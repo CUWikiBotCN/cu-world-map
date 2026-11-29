@@ -1,25 +1,57 @@
 <script lang="ts">
-import { onMount } from 'svelte'
-import { type LoadedExport, loadExport } from './lib/export'
+import { onMount, tick } from 'svelte'
+import { type CuExport, createViewer, loadExport, type MapViewer } from './lib/export'
 import { formatBytes, formatCount, formatTimestamp } from './lib/format'
-import type { ExportSummary } from './types'
+import type { ExportSummary, ViewerStats } from './types'
 
 let summary = $state<ExportSummary | null>(null)
 let fileName = $state('')
 let fileSize = $state(0)
 let error = $state('')
 let busy = $state(false)
+let dropActive = $state(false)
+let webgpu = $state<'checking' | 'available' | 'missing'>('checking')
+let viewerBusy = $state(false)
+let viewerError = $state('')
+let stats = $state<ViewerStats | null>(null)
 let dragging = $state(false)
-let webgpu = $state(false)
 let fileInput: HTMLInputElement
-let loaded: LoadedExport | null = null
+let canvas = $state<HTMLCanvasElement | null>(null)
+let viewer: MapViewer | null = null
+let running = false
+let frame = 0
+let dirty = true
+let lastStatsAt = 0
+let resizeObserver: ResizeObserver | null = null
+let pointerId: number | null = null
+let lastPointer: [number, number] = [0, 0]
 
 onMount(() => {
-  webgpu = 'gpu' in navigator
+  void detectWebgpu()
+  return () => stopViewer()
 })
 
+async function detectWebgpu() {
+  const gpu = (
+    navigator as Navigator & {
+      gpu?: { requestAdapter(): Promise<unknown | null> }
+    }
+  ).gpu
+  if (!gpu) {
+    webgpu = 'missing'
+    return
+  }
+  try {
+    webgpu = (await gpu.requestAdapter()) ? 'available' : 'missing'
+  } catch {
+    webgpu = 'missing'
+  }
+}
+
 function openPicker() {
-  if (!busy) fileInput?.click()
+  if (busy || !fileInput) return
+  fileInput.value = ''
+  fileInput.click()
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -36,16 +68,16 @@ function onInput(event: Event) {
 
 function onDragOver(event: DragEvent) {
   event.preventDefault()
-  dragging = true
+  dropActive = true
 }
 
 function onDragLeave() {
-  dragging = false
+  dropActive = false
 }
 
 function onDrop(event: DragEvent) {
   event.preventDefault()
-  dragging = false
+  dropActive = false
   void handleFile(event.dataTransfer?.files?.[0])
 }
 
@@ -56,22 +88,177 @@ async function handleFile(file: File | undefined) {
     return
   }
 
+  stopViewer()
   busy = true
   error = ''
+  viewerError = ''
   summary = null
-  loaded = null
   fileName = file.name
   fileSize = file.size
 
   try {
     const bytes = new Uint8Array(await file.arrayBuffer())
-    loaded = await loadExport(bytes)
+    const loaded = await loadExport(bytes)
     summary = loaded.summary
+    await tick()
+    await startViewer(loaded.handle)
   } catch (cause) {
     error = errorText(cause)
   } finally {
     busy = false
   }
+}
+
+async function startViewer(handle: CuExport) {
+  stopViewer()
+  viewerBusy = true
+  viewerError = ''
+  if (webgpu === 'missing') {
+    viewerError = '当前浏览器没有可用的 WebGPU'
+    viewerBusy = false
+    return
+  }
+
+  try {
+    const element = canvas
+    if (!element) throw new Error('地图画布没有挂载')
+    const host = element.parentElement
+    if (!host) throw new Error('地图画布没有挂载')
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const rect = host.getBoundingClientRect()
+    const width = Math.max(1, Math.round(rect.width * dpr))
+    const height = Math.max(1, Math.round(rect.height * dpr))
+    element.width = width
+    element.height = height
+    viewer = await createViewer(handle, element, width, height)
+    viewer.focusCamera()
+    resizeObserver = new ResizeObserver(onResize)
+    resizeObserver.observe(host)
+    running = true
+    dirty = true
+    lastStatsAt = 0
+    stats = viewer.stats() as ViewerStats
+    frame = requestAnimationFrame(loop)
+  } catch (cause) {
+    viewerError = errorText(cause)
+  } finally {
+    viewerBusy = false
+  }
+}
+
+function onResize() {
+  const host = canvas?.parentElement
+  if (!viewer || !canvas || !host) return
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  const rect = host.getBoundingClientRect()
+  const width = Math.max(1, Math.round(rect.width * dpr))
+  const height = Math.max(1, Math.round(rect.height * dpr))
+  if (width === canvas.width && height === canvas.height) return
+  canvas.width = width
+  canvas.height = height
+  viewer.resize(width, height)
+  dirty = true
+}
+
+function loop(time: number) {
+  if (!running) return
+  if (dirty && viewer) {
+    dirty = false
+    try {
+      viewer.draw()
+      if (time - lastStatsAt > 500) {
+        stats = viewer.stats() as ViewerStats
+        lastStatsAt = time
+      }
+    } catch (cause) {
+      viewerError = errorText(cause)
+    }
+  }
+  frame = requestAnimationFrame(loop)
+}
+
+function stopViewer() {
+  running = false
+  if (frame) cancelAnimationFrame(frame)
+  frame = 0
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  if (viewer) {
+    try {
+      viewer.free()
+    } catch {
+      // Already freed by a reload.
+    }
+    viewer = null
+  }
+  stats = null
+  pointerId = null
+  dragging = false
+}
+
+function mapInput(node: HTMLCanvasElement) {
+  const wheel = (event: WheelEvent) => {
+    if (!viewer) return
+    event.preventDefault()
+    const rect = node.getBoundingClientRect()
+    const scale = node.width / Math.max(rect.width, 1)
+    const factor = Math.exp(-event.deltaY * 0.0015)
+    viewer.zoomAt(factor, (event.clientX - rect.left) * scale, (event.clientY - rect.top) * scale)
+    dirty = true
+  }
+  node.addEventListener('wheel', wheel, { passive: false })
+  return {
+    destroy() {
+      node.removeEventListener('wheel', wheel)
+    },
+  }
+}
+
+function onPointerDown(event: PointerEvent) {
+  if (!viewer || !canvas || event.button !== 0) return
+  event.preventDefault()
+  pointerId = event.pointerId
+  lastPointer = [event.clientX, event.clientY]
+  dragging = true
+  canvas.setPointerCapture(event.pointerId)
+}
+
+function onPointerMove(event: PointerEvent) {
+  if (!viewer || !canvas || pointerId !== event.pointerId) return
+  const rect = canvas.getBoundingClientRect()
+  const scale = canvas.width / Math.max(rect.width, 1)
+  const dx = (event.clientX - lastPointer[0]) * scale
+  const dy = (event.clientY - lastPointer[1]) * scale
+  lastPointer = [event.clientX, event.clientY]
+  viewer.pan(dx, dy)
+  dirty = true
+}
+
+function onPointerUp(event: PointerEvent) {
+  if (pointerId !== event.pointerId) return
+  pointerId = null
+  dragging = false
+  if (canvas?.hasPointerCapture(event.pointerId)) {
+    canvas.releasePointerCapture(event.pointerId)
+  }
+}
+
+function onDoubleClick(event: MouseEvent) {
+  if (!viewer || !canvas) return
+  const rect = canvas.getBoundingClientRect()
+  const scale = canvas.width / Math.max(rect.width, 1)
+  viewer.zoomAt(2, (event.clientX - rect.left) * scale, (event.clientY - rect.top) * scale)
+  dirty = true
+}
+
+function fit() {
+  viewer?.fit()
+  dirty = true
+}
+
+function focusCamera() {
+  viewer?.focusCamera()
+  dirty = true
 }
 
 function errorText(cause: unknown): string {
@@ -80,7 +267,7 @@ function errorText(cause: unknown): string {
   return String(cause)
 }
 
-function stats(s: ExportSummary) {
+function statsRows(s: ExportSummary) {
   return [
     { label: '非空物块', value: formatCount(s.counts.solid_blocks) },
     { label: '液体格', value: formatCount(s.counts.liquid_cells) },
@@ -123,134 +310,196 @@ function layerKind(s: ExportSummary): string {
         <p>在浏览器里打开 CuWorldExport 导出的地层包</p>
       </div>
     </div>
-    <a class="source" href="https://github.com/Werewolf-Wu/cu-world-map" target="_blank" rel="noreferrer">
+    <a
+      class="source"
+      href="https://github.com/Werewolf-Wu/cu-world-map"
+      target="_blank"
+      rel="noreferrer"
+    >
       源码
     </a>
   </header>
 
-  <div
-    class="dropzone"
-    class:dragging
-    class:busy
-    role="button"
-    tabindex="0"
-    aria-label="选择 CuWorldExport 导出包"
-    onclick={openPicker}
-    onkeydown={onKeydown}
-    ondragover={onDragOver}
-    ondragleave={onDragLeave}
-    ondrop={onDrop}
-  >
-    <span class="drop-icon" aria-hidden="true">{busy ? '◌' : '⇩'}</span>
-    <strong>{busy ? '正在读取导出包…' : '把 .cuwe.zip 拖到这里'}</strong>
-    <span class="drop-hint">或点击选择文件。文件只在浏览器里读取，不会上传。</span>
-    {#if fileName}
-      <small>{fileName}</small>
-    {/if}
-    <input
-      class="sr-only"
-      bind:this={fileInput}
-      type="file"
-      accept=".zip,application/zip"
-      aria-label="选择导出包"
-      onchange={onInput}
-    />
-  </div>
+  {#if summary}
+    <section class="map-shell">
+      <div class="map-frame">
+        <canvas
+          bind:this={canvas}
+          use:mapInput
+          class:dragging
+          aria-label="地层地图，可拖动平移和缩放"
+          onpointerdown={onPointerDown}
+          onpointermove={onPointerMove}
+          onpointerup={onPointerUp}
+          onpointercancel={onPointerUp}
+          ondblclick={onDoubleClick}
+        ></canvas>
+        <div class="map-topbar">
+          <div class="map-heading">
+            <span class="eyebrow">第 {summary.layer.index} 层 · {layerKind(summary)}</span>
+            <strong>{summary.layer.title}</strong>
+          </div>
+          <div class="map-actions">
+            <button type="button" onclick={focusCamera}>回到相机</button>
+            <button type="button" onclick={fit}>整层</button>
+            <button type="button" onclick={openPicker}>换文件</button>
+          </div>
+        </div>
+        <div class="map-hud">
+          {#if stats}
+            <span>{stats.visible_chunks}/{stats.chunk_total} 区块</span>
+            <span>{stats.pixels_per_unit.toFixed(2)} px/格</span>
+            <span>{formatCount(stats.scene.block_instances)} 物块</span>
+          {:else}
+            <span>准备地图…</span>
+          {/if}
+        </div>
+        {#if viewerBusy}
+          <div class="map-overlay">正在准备地图…</div>
+        {/if}
+        {#if viewerError}
+          <div class="map-overlay error">{viewerError}</div>
+        {/if}
+      </div>
+      <p class="map-hint">拖动平移，滚轮或双击缩放。文件只在本地读取，不会上传。</p>
+    </section>
+
+    <details class="summary-panel">
+      <summary>导出信息与统计</summary>
+      <div class="summary-body">
+        <div class="result-head">
+          <div>
+            <p class="eyebrow">第 {summary.layer.index} 层 · {layerKind(summary)}</p>
+            <h2>{summary.layer.title}</h2>
+          </div>
+          <span
+            class="badge"
+            class:good={summary.render.has_render}
+            class:bad={!summary.render.has_render}
+          >
+            {summary.render.has_render ? '渲染参数已导出' : '缺少渲染参数'}
+          </span>
+        </div>
+
+        <p class="meta">
+          {fileName} · {formatBytes(fileSize)} · 解压后 {formatBytes(summary.files.uncompressed_bytes)}
+        </p>
+
+        <div class="stats">
+          {#each statsRows(summary) as item (item.label)}
+            <div class="stat">
+              <span>{item.label}</span>
+              <strong>{item.value}</strong>
+            </div>
+          {/each}
+        </div>
+
+        <div class="columns">
+          <section class="panel">
+            <h3>导出信息</h3>
+            <dl>
+              <dt>地图</dt>
+              <dd>{summary.size.width} × {summary.size.height} 格</dd>
+              <dt>区块</dt>
+              <dd>
+                {summary.size.chunk_width} × {summary.size.chunk_height}，每块 {summary.size.chunk_size} 格
+              </dd>
+              <dt>导出器</dt>
+              <dd>{summary.exporter.name} {summary.exporter.version}</dd>
+              <dt>游戏</dt>
+              <dd>{summary.game.product} {summary.game.version}</dd>
+              <dt>Unity</dt>
+              <dd>{summary.game.unity}</dd>
+              <dt>导出时间</dt>
+              <dd>{formatTimestamp(summary.created_utc)}</dd>
+              <dt>相机</dt>
+              <dd>{cameraLabel(summary)}</dd>
+              <dt>格式</dt>
+              <dd>{summary.format} v{summary.schema_version}</dd>
+            </dl>
+          </section>
+
+          <section class="panel">
+            <h3>渲染数据</h3>
+            <ul class="flags">
+              {#each renderFlags(summary) as flag (flag.label)}
+                <li>
+                  <span>{flag.label}</span>
+                  <span class:yes={flag.on} class:no={!flag.on}>{flag.on ? '有' : '无'}</span>
+                </li>
+              {/each}
+            </ul>
+            {#if summary.render.notes.length}
+              <ul class="notes">
+                {#each summary.render.notes as note}
+                  <li>{note}</li>
+                {/each}
+              </ul>
+            {/if}
+          </section>
+        </div>
+
+        {#if summary.warnings.length}
+          <details class="warnings">
+            <summary>{summary.warnings.length} 条导出警告</summary>
+            <ul>
+              {#each summary.warnings as warning}
+                <li>{warning}</li>
+              {/each}
+            </ul>
+          </details>
+        {/if}
+      </div>
+    </details>
+  {:else}
+    <div
+      class="dropzone"
+      class:dragging={dropActive}
+      class:busy
+      role="button"
+      tabindex="0"
+      aria-label="选择 CuWorldExport 导出包"
+      onclick={openPicker}
+      onkeydown={onKeydown}
+      ondragover={onDragOver}
+      ondragleave={onDragLeave}
+      ondrop={onDrop}
+    >
+      <span class="drop-icon" aria-hidden="true">{busy ? '◌' : '⇩'}</span>
+      <strong>{busy ? '正在读取导出包…' : '把 .cuwe.zip 拖到这里'}</strong>
+      <span class="drop-hint">或点击选择文件。文件只在浏览器里读取，不会上传。</span>
+      {#if fileName}
+        <small>{fileName}</small>
+      {/if}
+    </div>
+  {/if}
 
   {#if error}
     <p class="error" role="alert">{error}</p>
   {/if}
 
-  {#if summary}
-    <section class="result" aria-live="polite">
-      <div class="result-head">
-        <div>
-          <p class="eyebrow">第 {summary.layer.index} 层 · {layerKind(summary)}</p>
-          <h2>{summary.layer.title}</h2>
-        </div>
-        <span class="badge" class:good={summary.render.has_render} class:bad={!summary.render.has_render}>
-          {summary.render.has_render ? '渲染参数已导出' : '缺少渲染参数'}
-        </span>
-      </div>
-
-      <p class="meta">
-        {fileName} · {formatBytes(fileSize)} · 解压后 {formatBytes(summary.files.uncompressed_bytes)}
-      </p>
-
-      <div class="stats">
-        {#each stats(summary) as item (item.label)}
-          <div class="stat">
-            <span>{item.label}</span>
-            <strong>{item.value}</strong>
-          </div>
-        {/each}
-      </div>
-
-      <div class="columns">
-        <section class="panel">
-          <h3>导出信息</h3>
-          <dl>
-            <dt>地图</dt>
-            <dd>{summary.size.width} × {summary.size.height} 格</dd>
-            <dt>区块</dt>
-            <dd>{summary.size.chunk_width} × {summary.size.chunk_height}，每块 {summary.size.chunk_size} 格</dd>
-            <dt>导出器</dt>
-            <dd>{summary.exporter.name} {summary.exporter.version}</dd>
-            <dt>游戏</dt>
-            <dd>{summary.game.product} {summary.game.version}</dd>
-            <dt>Unity</dt>
-            <dd>{summary.game.unity}</dd>
-            <dt>导出时间</dt>
-            <dd>{formatTimestamp(summary.created_utc)}</dd>
-            <dt>相机</dt>
-            <dd>{cameraLabel(summary)}</dd>
-            <dt>格式</dt>
-            <dd>{summary.format} v{summary.schema_version}</dd>
-          </dl>
-        </section>
-
-        <section class="panel">
-          <h3>渲染数据</h3>
-          <ul class="flags">
-            {#each renderFlags(summary) as flag (flag.label)}
-              <li>
-                <span>{flag.label}</span>
-                <span class:yes={flag.on} class:no={!flag.on}>{flag.on ? '有' : '无'}</span>
-              </li>
-            {/each}
-          </ul>
-          {#if summary.render.notes.length}
-            <ul class="notes">
-              {#each summary.render.notes as note}
-                <li>{note}</li>
-              {/each}
-            </ul>
-          {/if}
-        </section>
-      </div>
-
-      {#if summary.warnings.length}
-        <details class="warnings">
-          <summary>{summary.warnings.length} 条导出警告</summary>
-          <ul>
-            {#each summary.warnings as warning}
-              <li>{warning}</li>
-            {/each}
-          </ul>
-        </details>
-      {/if}
-
-      <p class="stage-note">骨架版本：已读取导出元数据，地图绘制将在下一个提交接入。</p>
-    </section>
-  {/if}
+  <input
+    class="sr-only"
+    bind:this={fileInput}
+    type="file"
+    accept=".zip,application/zip"
+    aria-label="选择导出包"
+    onchange={onInput}
+  />
 
   <footer>
     <span>
       AGPL-3.0-or-later ·
-      <a href="https://github.com/Werewolf-Wu/cu-world-map" target="_blank" rel="noreferrer">源码与许可证</a>
+      <a href="https://github.com/Werewolf-Wu/cu-world-map" target="_blank" rel="noreferrer">
+        源码与许可证
+      </a>
     </span>
-    <span class="gpu" class:on={webgpu} class:off={!webgpu}>
-      {webgpu ? 'WebGPU 可用' : 'WebGPU 不可用'}
+    <span class="gpu" class:on={webgpu === 'available'} class:off={webgpu === 'missing'}>
+      {webgpu === 'checking'
+        ? '检查 WebGPU…'
+        : webgpu === 'available'
+          ? 'WebGPU 可用'
+          : 'WebGPU 不可用'}
     </span>
   </footer>
 </main>
@@ -363,22 +612,140 @@ function layerKind(s: ExportSummary): string {
     overflow-wrap: anywhere;
   }
 
-  .error {
-    margin: 1rem 0 0;
-    padding: 0.7rem 0.9rem;
-    border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
-    border-radius: 10px;
-    color: var(--error);
-    background: color-mix(in srgb, var(--error) 10%, transparent);
-    font-size: 0.9rem;
+  .map-shell {
+    margin-top: 0.2rem;
   }
 
-  .result {
-    margin-top: 1.4rem;
-    padding: 1.4rem;
+  .map-frame {
+    position: relative;
+    height: clamp(420px, 68vh, 900px);
+    overflow: hidden;
     border: 1px solid var(--border);
     border-radius: 18px;
+    background: #070b0e;
+  }
+
+  .map-frame canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+    touch-action: none;
+  }
+
+  .map-frame canvas.dragging {
+    cursor: grabbing;
+  }
+
+  .map-topbar {
+    position: absolute;
+    top: 0.8rem;
+    right: 0.8rem;
+    left: 0.8rem;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.8rem;
+    pointer-events: none;
+  }
+
+  .map-heading {
+    display: grid;
+    gap: 0.1rem;
+    padding: 0.5rem 0.7rem;
+    border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+    border-radius: 12px;
+    background: rgb(7 11 14 / 76%);
+    backdrop-filter: blur(6px);
+  }
+
+  .map-heading strong {
+    font-size: 1.05rem;
+  }
+
+  .map-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    justify-content: flex-end;
+    pointer-events: auto;
+  }
+
+  .map-actions button {
+    padding: 0.34rem 0.62rem;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    color: var(--text);
+    background: rgb(7 11 14 / 76%);
+    font-size: 0.78rem;
+    cursor: pointer;
+    backdrop-filter: blur(6px);
+  }
+
+  .map-actions button:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .map-hud {
+    position: absolute;
+    bottom: 0.75rem;
+    left: 0.75rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem 0.7rem;
+    padding: 0.4rem 0.6rem;
+    border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+    border-radius: 9px;
+    color: var(--muted);
+    background: rgb(7 11 14 / 72%);
+    font-family: ui-monospace, 'Cascadia Code', monospace;
+    font-size: 0.74rem;
+    pointer-events: none;
+  }
+
+  .map-overlay {
+    position: absolute;
+    inset: 50% auto auto 50%;
+    transform: translate(-50%, -50%);
+    padding: 0.55rem 0.8rem;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    color: var(--text);
+    background: rgb(7 11 14 / 88%);
+    font-size: 0.86rem;
+    white-space: nowrap;
+  }
+
+  .map-overlay.error {
+    max-width: min(80%, 34rem);
+    border-color: color-mix(in srgb, var(--error) 45%, transparent);
+    color: var(--error);
+    white-space: normal;
+  }
+
+  .map-hint {
+    margin: 0.6rem 0 0;
+    color: var(--muted);
+    font-size: 0.8rem;
+  }
+
+  .summary-panel {
+    margin-top: 1.1rem;
+    border: 1px solid var(--border);
+    border-radius: 16px;
     background: color-mix(in oklab, var(--surface) 92%, transparent);
+  }
+
+  .summary-panel > summary {
+    padding: 0.8rem 1rem;
+    color: var(--muted);
+    font-size: 0.86rem;
+    cursor: pointer;
+  }
+
+  .summary-body {
+    padding: 0 1.2rem 1.2rem;
   }
 
   .result-head {
@@ -560,10 +927,14 @@ function layerKind(s: ExportSummary): string {
     margin-top: 0.25rem;
   }
 
-  .stage-note {
+  .error {
     margin: 1rem 0 0;
-    color: var(--muted);
-    font-size: 0.82rem;
+    padding: 0.7rem 0.9rem;
+    border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
+    border-radius: 10px;
+    color: var(--error);
+    background: color-mix(in srgb, var(--error) 10%, transparent);
+    font-size: 0.9rem;
   }
 
   footer {
@@ -612,8 +983,26 @@ function layerKind(s: ExportSummary): string {
       grid-template-columns: 1fr;
     }
 
-    .result {
-      padding: 1rem;
+    .summary-body {
+      padding: 0 0.9rem 1rem;
+    }
+
+    .map-frame {
+      height: clamp(360px, 58vh, 640px);
+    }
+
+    .map-topbar {
+      top: 0.5rem;
+      right: 0.5rem;
+      left: 0.5rem;
+    }
+
+    .map-heading {
+      padding: 0.4rem 0.55rem;
+    }
+
+    .map-actions button {
+      padding: 0.3rem 0.5rem;
     }
   }
 </style>

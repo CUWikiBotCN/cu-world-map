@@ -5,8 +5,12 @@
 ## 现在能做什么
 
 - 在本地读取 `.cuwe.zip` 或导出目录，显示层号、地图尺寸、区块、物块、液体、对象、精灵、渲染参数等元数据。
+- 用 WebGPU 画出全亮整层地图：背景、物块及其朝向、精灵图、其他 Tilemap、液体纯色粒子。
+- 拖动平移，滚轮或双击缩放；可以一键回到导出时的相机位置或适应整层。
+- 按视野分块绘制；打开 10 MB 左右的导出后，本机首次看到地图约 2–3 秒。
 - 校验导出包的基本结构；导出器警告和缺失文件会列在界面上。
-- 地图渲染、光照和后期效果按阶段接入，见仓库的提交记录。
+
+光照、液体着色器和后期效果还没接入。当前图是全亮图，不计算 Light2D 光照。
 
 网站不托管地图、导出包或游戏素材。导出包只在浏览器里用 wasm 读取，不上传到任何服务器。
 
@@ -33,6 +37,15 @@ pnpm dev
 | `cargo clippy --workspace --all-targets`                                    | Rust lint                             |
 | `cargo build --release -p cu-world-map-web --target wasm32-unknown-unknown` | 单独构建 wasm                         |
 
+本机无窗口渲染（用于和参考图对照）：
+
+```sh
+cargo run --release -p cu-world-map-render --example headless -- \
+  export.cuwe.zip out.png --width 1024 --height 1024 --center 0 448 --ppu 8
+```
+
+不传 `--width` / `--height` 时按整层 8 像素每格输出。
+
 ## 目录
 
 ```
@@ -48,6 +61,8 @@ public/        CNAME 等静态文件
 ## 测试数据
 
 `fixtures/synthetic.cuwe.zip` 由插件仓库的 `examples/minimal/make_synthetic.py` 生成，是确定性的合成数据：物块和精灵都由程序画出，不含游戏素材。`fixtures/synthetic-preview.png` 是同一份数据的参考预览。测试不依赖游戏文件。
+
+渲染器用线性色彩空间混合，输出到 sRGB。和 `preview.py` 对照时，液体形状和颜色、房间背景 Tilemap 会有差别：预览器把液体画成一层再混合，忽略其他 Tilemap，并按 sRGB 混合。和私有渲染器的全亮图对照时，背景、物块和精灵的中位亮度比为 1.00。
 
 参考用的私有渲染器、真实导出包和截图只在本地 `_ref/`，已被 git 忽略，不进入仓库。
 

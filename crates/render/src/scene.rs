@@ -1,0 +1,1317 @@
+//! Turns an export into draw instances and one sprite atlas.
+//!
+//! Coordinates are world units (block centres at half-integer offsets from the
+//! layer centre), y up. Instances carry world-space axes so the vertex shader
+//! only has to evaluate `center + axis_x * x + axis_y * y`.
+
+use std::collections::{BTreeMap, HashMap};
+
+use bytemuck::{Pod, Zeroable};
+use cu_world_map_core::{Export, ExportError, World};
+use image::RgbaImage;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+const ATLAS_SIZES: [u32; 5] = [512, 1024, 2048, 4096, 8192];
+const ATLAS_PAD: u32 = 1;
+const WHITE_KEY: &str = "__white__";
+const FALLBACK_BLOCK_SORT: (i64, i64) = (0, 1000);
+const OBJECT_CATEGORIES: [&str; 3] = ["world", "player", "scene"];
+
+pub const FLAG_TILED: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct Instance {
+    pub center: [f32; 2],
+    pub axis_x: [f32; 2],
+    pub axis_y: [f32; 2],
+    pub uv: [f32; 4],
+    pub color: [f32; 4],
+    pub flags: u32,
+    pub tile_repeat: [f32; 2],
+    pub _padding: f32,
+}
+
+impl Instance {
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32x2,
+            2 => Float32x2,
+            3 => Float32x4,
+            4 => Float32x4,
+            5 => Uint32,
+            6 => Float32x2,
+        ],
+    };
+}
+
+pub struct Scene {
+    pub width: u32,
+    pub height: u32,
+    pub half_width: f32,
+    pub half_height: f32,
+    pub background: [f32; 4],
+    pub atlas_width: u32,
+    pub atlas_height: u32,
+    pub atlas_pixels: Vec<u8>,
+    pub chunks: Vec<ChunkInstances>,
+    pub below: Vec<Instance>,
+    pub above: Vec<Instance>,
+    pub block_sort: (i64, i64),
+    pub liquid_sort: (i64, i64),
+    pub stats: SceneStats,
+    pub warnings: Vec<String>,
+}
+
+pub struct ChunkInstances {
+    pub cx: i32,
+    pub cy: i32,
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+    /// Blocks first, then liquids.
+    pub instances: Vec<Instance>,
+    pub block_count: u32,
+    pub liquid_count: u32,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct SceneStats {
+    pub block_instances: u64,
+    pub liquid_instances: u64,
+    pub background_instances: u64,
+    pub object_instances: u64,
+    pub tilemap_instances: u64,
+    pub atlas_sprites: u64,
+    pub atlas_width: u32,
+    pub atlas_height: u32,
+    pub atlas_bytes: u64,
+    pub chunks: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SceneError {
+    #[error(transparent)]
+    Export(#[from] ExportError),
+    #[error("invalid JSON in {path}: {source}")]
+    Json {
+        path: String,
+        source: serde_json::Error,
+    },
+    #[error("invalid JSONL in {path} line {line}: {source}")]
+    JsonLine {
+        path: String,
+        line: usize,
+        source: serde_json::Error,
+    },
+    #[error("bad grid {path}: {message}")]
+    Grid { path: String, message: String },
+    #[error("PNG {path}: {source}")]
+    Image {
+        path: String,
+        source: image::ImageError,
+    },
+    #[error("sprite atlas does not fit 8192 x 8192")]
+    AtlasFull,
+}
+
+pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
+    let world = export.world();
+    let mut warnings = Vec::new();
+
+    let palette: PaletteFile = read_json(export, "palette.json")?;
+    let chunks_file: ChunksFile = read_json(export, "chunks.json")?;
+    let liquids: LiquidsFile = read_json(export, "liquids.json")?;
+    let sprites: BTreeMap<String, SpriteInfo> = read_json(export, "sprites.json")?;
+    let objects: Vec<ObjectRecord> = read_jsonl(export, "objects.jsonl")?;
+    let tilemaps: Vec<TilemapRecord> = read_jsonl(export, "tilemaps.jsonl")?;
+
+    let layer_values: HashMap<i64, i64> = world
+        .sorting_layers
+        .iter()
+        .map(|layer| (layer.id, layer.value))
+        .collect();
+
+    let block_sort = block_sort_key(world, &layer_values);
+    let liquid_sort = liquids
+        .liquids
+        .iter()
+        .filter_map(|liquid| liquid.sorting.as_ref())
+        .map(|sorting| sort_key(Some(sorting), &layer_values, (block_sort.0 + 1, 0)))
+        .max()
+        .unwrap_or((block_sort.0 + 1, 0));
+
+    let (atlas, sprite_refs) = build_atlas(export, &sprites, &mut warnings)?;
+    let white_uv = atlas.entries[WHITE_KEY].uv;
+
+    let mut chunk_builders: BTreeMap<(i32, i32), ChunkBuilder> = BTreeMap::new();
+    for record in &chunks_file.chunks {
+        chunk_builders
+            .entry((record.cx, record.cy))
+            .or_insert(ChunkBuilder {
+                cx: record.cx,
+                cy: record.cy,
+                instances: Vec::new(),
+                block_count: 0,
+            });
+    }
+
+    let width = world.size.width;
+    let height = world.size.height;
+    let chunk_size = world.size.chunk_size.max(1);
+    if chunks_file.chunk_width != 0 && chunks_file.chunk_width != world.size.chunk_width {
+        warnings.push(format!(
+            "chunks.json says {}x{} chunks, world.json says {}x{}",
+            chunks_file.chunk_width,
+            chunks_file.chunk_height,
+            world.size.chunk_width,
+            world.size.chunk_height
+        ));
+    }
+    let half_w = world.size.half_width;
+    let half_h = world.size.half_height;
+    let cells = u64::from(width) * u64::from(height);
+
+    let blocks = read_bytes(export, "blocks.u16le.bin")?;
+    let xforms = read_bytes(export, "tile_xform.u8.bin")?;
+    if blocks.len() as u64 != cells * 2 {
+        return Err(SceneError::Grid {
+            path: "blocks.u16le.bin".to_owned(),
+            message: format!("{} bytes, expected {}", blocks.len(), cells * 2),
+        });
+    }
+    if xforms.len() as u64 != cells {
+        return Err(SceneError::Grid {
+            path: "tile_xform.u8.bin".to_owned(),
+            message: format!("{} bytes, expected {cells}", xforms.len()),
+        });
+    }
+    let extra_xforms = read_extra_xforms(export)?;
+
+    let tile_refs: Vec<Option<TileRef>> = palette
+        .tiles
+        .iter()
+        .map(|tile| {
+            let asset = tile
+                .asset
+                .as_ref()
+                .and_then(|key| palette.tile_assets.get(key))?;
+            let sprite = asset
+                .sprite
+                .as_ref()
+                .and_then(|key| sprite_refs.get(key))
+                .copied()?;
+            Some(TileRef {
+                sprite,
+                color: asset.color,
+            })
+        })
+        .collect();
+
+    let mut block_instances = 0u64;
+    let mut cell = 0usize;
+    for x in 0..width {
+        for y in 0..height {
+            let block = u16::from_le_bytes([blocks[cell * 2], blocks[cell * 2 + 1]]);
+            let code = xforms[cell];
+            cell += 1;
+            if block == 0 {
+                continue;
+            }
+
+            let center = [x as f32 - half_w + 0.5, y as f32 - half_h + 0.5];
+            let instance = match tile_refs.get(block as usize).and_then(|tile| *tile) {
+                Some(tile) => {
+                    let linear = decode_xform(code, extra_xforms.get(&(x as i32, y as i32)))
+                        .unwrap_or([[1.0, 0.0], [0.0, 1.0]]);
+                    let geometry = tile.sprite.geometry("Simple", None);
+                    make_instance(center, linear, tile.color, geometry)
+                }
+                None => make_flat(center, [0.5, 0.5], [0.5, 0.5, 0.5, 1.0], white_uv),
+            };
+            chunk_builders
+                .entry(((x / chunk_size) as i32, (y / chunk_size) as i32))
+                .or_insert_with(|| ChunkBuilder {
+                    cx: (x / chunk_size) as i32,
+                    cy: (y / chunk_size) as i32,
+                    instances: Vec::new(),
+                    block_count: 0,
+                })
+                .instances
+                .push(instance);
+            block_instances += 1;
+        }
+    }
+    for builder in chunk_builders.values_mut() {
+        builder.block_count = builder.instances.len() as u32;
+    }
+
+    let fluid = read_bytes(export, "fluid.u8.bin")?;
+    if fluid.len() as u64 != cells {
+        return Err(SceneError::Grid {
+            path: "fluid.u8.bin".to_owned(),
+            message: format!("{} bytes, expected {cells}", fluid.len()),
+        });
+    }
+    let liquid_colors: Vec<[f32; 4]> = liquids
+        .liquids
+        .iter()
+        .map(|liquid| liquid_color(export, liquid, &mut warnings))
+        .collect();
+    let rule = &liquids.surface_rule;
+    let cell_size = rule.cell_size.max(0.01);
+    let mut liquid_instances = 0u64;
+    for x in 1..width.saturating_sub(2) {
+        for y in 1..height.saturating_sub(2) {
+            let index = (x * height + y) as usize;
+            let value = fluid[index];
+            if value == 0 {
+                continue;
+            }
+            let kind = (value - 1) as usize;
+            let Some(color) = liquid_colors.get(kind).copied() else {
+                continue;
+            };
+            let above = if y + 1 < height {
+                fluid[(x * height + y + 1) as usize]
+            } else {
+                0
+            };
+            let left = if x > 0 {
+                fluid[((x - 1) * height + y) as usize]
+            } else {
+                0
+            };
+            let right = if x + 1 < width {
+                fluid[((x + 1) * height + y) as usize]
+            } else {
+                0
+            };
+            let surface = above == 0 && (left == 0 || right == 0);
+            let (height, offset) = if surface {
+                (rule.surface_height, rule.surface_offset_y)
+            } else {
+                (cell_size, 0.0)
+            };
+            let center = [x as f32 - half_w + 0.5, y as f32 - half_h + 0.5 + offset];
+            let instance = make_flat(center, [cell_size * 0.5, height * 0.5], color, white_uv);
+            chunk_builders
+                .entry(((x / chunk_size) as i32, (y / chunk_size) as i32))
+                .or_insert_with(|| ChunkBuilder {
+                    cx: (x / chunk_size) as i32,
+                    cy: (y / chunk_size) as i32,
+                    instances: Vec::new(),
+                    block_count: 0,
+                })
+                .instances
+                .push(instance);
+            liquid_instances += 1;
+        }
+    }
+
+    let mut chunks: Vec<ChunkInstances> = chunk_builders
+        .into_values()
+        .map(|builder| {
+            let block_count = builder.block_count;
+            let liquid_count = builder.instances.len() as u32 - block_count;
+            let min = [
+                builder.cx as f32 * chunk_size as f32 - half_w,
+                builder.cy as f32 * chunk_size as f32 - half_h,
+            ];
+            let max = [
+                (builder.cx + 1) as f32 * chunk_size as f32 - half_w,
+                (builder.cy + 1) as f32 * chunk_size as f32 - half_h,
+            ];
+            ChunkInstances {
+                cx: builder.cx,
+                cy: builder.cy,
+                min,
+                max,
+                instances: builder.instances,
+                block_count,
+                liquid_count,
+            }
+        })
+        .collect();
+    chunks.sort_by_key(|chunk| (chunk.cx, chunk.cy));
+
+    let mut below: Vec<SortedInstance> = Vec::new();
+    let mut above: Vec<SortedInstance> = Vec::new();
+    let mut tie = 0u64;
+    let mut background_instances = 0u64;
+    let mut object_instances = 0u64;
+    let mut tilemap_instances = 0u64;
+
+    let mut background_objects: HashMap<(i32, i32), i64> = HashMap::new();
+    for record in &chunks_file.chunks {
+        if let Some(background) = &record.background {
+            let position = background
+                .position
+                .map(|position| [position[0], position[1]])
+                .unwrap_or([0.0, 0.0]);
+            let cx = ((position[0] + half_w) / chunk_size as f32).floor() as i32;
+            let cy = ((position[1] + half_h) / chunk_size as f32).floor() as i32;
+            if let Some(object) = background.object {
+                background_objects.insert((cx, cy), object);
+            }
+        }
+
+        let Some(background) = &record.background else {
+            continue;
+        };
+        let Some(sprite) = background
+            .sprite
+            .as_ref()
+            .and_then(|key| sprite_refs.get(key))
+            .copied()
+        else {
+            continue;
+        };
+        let position = background
+            .position
+            .map(|position| [position[0], position[1]])
+            .unwrap_or([0.0, 0.0]);
+        let size = background
+            .size
+            .unwrap_or([chunk_size as f32, chunk_size as f32]);
+        let mode = background.draw_mode.as_deref().unwrap_or("Simple");
+        let geometry = sprite.geometry(mode, Some(size));
+        let instance = make_instance(
+            position,
+            [[1.0, 0.0], [0.0, 1.0]],
+            background.color,
+            geometry,
+        );
+        let key = sort_key(
+            background.sorting.as_ref(),
+            &layer_values,
+            (block_sort.0 - 1, 0),
+        );
+        below.push(SortedInstance { key, tie, instance });
+        tie += 1;
+        background_instances += 1;
+    }
+
+    for object in &objects {
+        if !object.active_in_hierarchy {
+            continue;
+        }
+        let is_background = object.category == "terrain" && object.base_name == "ChunkBack";
+        if object.category == "terrain" && !is_background {
+            continue;
+        }
+        if !is_background && !OBJECT_CATEGORIES.contains(&object.category.as_str()) {
+            continue;
+        }
+        if is_background {
+            let cx = ((object.position[0] + half_w) / chunk_size as f32).floor() as i32;
+            let cy = ((object.position[1] + half_h) / chunk_size as f32).floor() as i32;
+            if background_objects.get(&(cx, cy)) == Some(&object.id) {
+                continue;
+            }
+        }
+
+        for component in &object.components {
+            if component.type_name != "UnityEngine.SpriteRenderer"
+                || component.enabled == Some(false)
+                || component.error.is_some()
+            {
+                continue;
+            }
+            let Some(sprite) = component
+                .sprite
+                .as_ref()
+                .and_then(|key| sprite_refs.get(key))
+                .copied()
+            else {
+                continue;
+            };
+            let mode = component.draw_mode.as_deref().unwrap_or("Simple");
+            let geometry = sprite.geometry(mode, component.size);
+            let flip_x = if component.flip_x { -1.0 } else { 1.0 };
+            let flip_y = if component.flip_y { -1.0 } else { 1.0 };
+            let sx = object.lossy_scale[0] * flip_x;
+            let sy = object.lossy_scale[1] * flip_y;
+            let rotation = rotation_matrix(object.euler_z);
+            let linear = [
+                [rotation[0][0] * sx, rotation[0][1] * sy],
+                [rotation[1][0] * sx, rotation[1][1] * sy],
+            ];
+            if linear[0][0] * linear[1][1] - linear[0][1] * linear[1][0] > -1e-9
+                && linear[0][0] * linear[1][1] - linear[0][1] * linear[1][0] < 1e-9
+            {
+                continue;
+            }
+            let instance = make_instance(
+                [object.position[0], object.position[1]],
+                linear,
+                component.color,
+                geometry,
+            );
+            let key = sort_key(component.sorting.as_ref(), &layer_values, (0, 0));
+            let target = if key <= block_sort {
+                &mut below
+            } else {
+                &mut above
+            };
+            target.push(SortedInstance { key, tie, instance });
+            tie += 1;
+            object_instances += 1;
+            if is_background {
+                background_instances += 1;
+            }
+        }
+    }
+
+    for record in &tilemaps {
+        if !record.renderer.enabled {
+            continue;
+        }
+        let key = sort_key(record.renderer.sorting.as_ref(), &layer_values, (0, 0));
+        let target = if key <= block_sort {
+            &mut below
+        } else {
+            &mut above
+        };
+        let base_color = record.color;
+        for cell in &record.cells {
+            let Some(cell) = parse_tilemap_cell(cell) else {
+                continue;
+            };
+            let Some(asset) = palette.tile_assets.get(cell.asset) else {
+                continue;
+            };
+            let Some(sprite) = asset
+                .sprite
+                .as_ref()
+                .and_then(|key| sprite_refs.get(key))
+                .copied()
+            else {
+                continue;
+            };
+            let linear =
+                decode_xform(cell.code, cell.matrix.as_ref()).unwrap_or([[1.0, 0.0], [0.0, 1.0]]);
+            let sx = record.lossy_scale[0];
+            let sy = record.lossy_scale[1];
+            let scaled = [
+                [sx * linear[0][0], sx * linear[0][1]],
+                [sy * linear[1][0], sy * linear[1][1]],
+            ];
+            let position = [
+                record.position[0] + sx * (cell.x + record.tile_anchor[0]),
+                record.position[1] + sy * (cell.y + record.tile_anchor[1]),
+            ];
+            let color = multiply_colors([base_color, cell.color, asset.color]);
+            let geometry = sprite.geometry("Simple", None);
+            let instance = make_instance(position, scaled, Some(color), geometry);
+            target.push(SortedInstance { key, tie, instance });
+            tie += 1;
+            tilemap_instances += 1;
+        }
+    }
+
+    below.sort_by_key(|item| (item.key, item.tie));
+    above.sort_by_key(|item| (item.key, item.tie));
+    let below: Vec<Instance> = below.into_iter().map(|item| item.instance).collect();
+    let above: Vec<Instance> = above.into_iter().map(|item| item.instance).collect();
+
+    let background = world
+        .environment
+        .get("background_color")
+        .and_then(color_from_value)
+        .map(|color| color.map_rgb(srgb_to_linear))
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+
+    let stats = SceneStats {
+        block_instances,
+        liquid_instances,
+        background_instances,
+        object_instances,
+        tilemap_instances,
+        atlas_sprites: sprite_refs.len() as u64,
+        atlas_width: atlas.width,
+        atlas_height: atlas.height,
+        atlas_bytes: atlas.pixels.len() as u64,
+        chunks: chunks.len() as u64,
+    };
+
+    Ok(Scene {
+        width,
+        height,
+        half_width: half_w,
+        half_height: half_h,
+        background,
+        atlas_width: atlas.width,
+        atlas_height: atlas.height,
+        atlas_pixels: atlas.pixels,
+        chunks,
+        below,
+        above,
+        block_sort,
+        liquid_sort,
+        stats,
+        warnings,
+    })
+}
+
+#[derive(Default)]
+struct ChunkBuilder {
+    cx: i32,
+    cy: i32,
+    instances: Vec<Instance>,
+    block_count: u32,
+}
+
+struct SortedInstance {
+    key: (i64, i64),
+    tie: u64,
+    instance: Instance,
+}
+
+#[derive(Clone, Copy)]
+struct TileRef {
+    sprite: SpriteRef,
+    color: Option<[f32; 4]>,
+}
+
+#[derive(Clone, Copy)]
+struct SpriteRef {
+    uv: [f32; 4],
+    source_size: [u32; 2],
+    rect: [f32; 4],
+    base_rect: [f32; 4],
+    png_rect: [f32; 4],
+    offset: [f32; 2],
+    pivot: [f32; 2],
+    ppu: f32,
+}
+
+struct Geometry {
+    center_offset: [f32; 2],
+    half: [f32; 2],
+    uv: [f32; 4],
+    tiled: bool,
+    tile_repeat: [f32; 2],
+}
+
+impl SpriteRef {
+    fn geometry(&self, draw_mode: &str, size: Option<[f32; 2]>) -> Geometry {
+        if matches!(draw_mode, "Tiled" | "Sliced")
+            && let Some(size) = size
+            && size[0] > 0.0
+            && size[1] > 0.0
+        {
+            let pivot = [
+                if self.rect[2] != 0.0 {
+                    self.pivot[0] / self.rect[2]
+                } else {
+                    0.5
+                },
+                if self.rect[3] != 0.0 {
+                    self.pivot[1] / self.rect[3]
+                } else {
+                    0.5
+                },
+            ];
+            let tile_repeat = [
+                size[0] / (self.source_size[0].max(1) as f32 / self.ppu),
+                size[1] / (self.source_size[1].max(1) as f32 / self.ppu),
+            ];
+            return Geometry {
+                center_offset: [(0.5 - pivot[0]) * size[0], (0.5 - pivot[1]) * size[1]],
+                half: [size[0] * 0.5, size[1] * 0.5],
+                uv: self.uv,
+                tiled: draw_mode == "Tiled",
+                tile_repeat,
+            };
+        }
+
+        let origin = [
+            self.offset[0] + self.png_rect[0] - self.base_rect[0] - self.pivot[0],
+            self.offset[1] + self.png_rect[1] - self.base_rect[1] - self.pivot[1],
+        ];
+        let half = [
+            self.source_size[0] as f32 / (2.0 * self.ppu),
+            self.source_size[1] as f32 / (2.0 * self.ppu),
+        ];
+        Geometry {
+            center_offset: [
+                (origin[0] + self.source_size[0] as f32 * 0.5) / self.ppu,
+                (origin[1] + self.source_size[1] as f32 * 0.5) / self.ppu,
+            ],
+            half,
+            uv: self.uv,
+            tiled: false,
+            tile_repeat: [1.0, 1.0],
+        }
+    }
+}
+
+fn make_instance(
+    position: [f32; 2],
+    linear: [[f32; 2]; 2],
+    color: Option<[f32; 4]>,
+    geometry: Geometry,
+) -> Instance {
+    let color = color.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+    let offset = geometry.center_offset;
+    Instance {
+        center: [
+            position[0] + linear[0][0] * offset[0] + linear[0][1] * offset[1],
+            position[1] + linear[1][0] * offset[0] + linear[1][1] * offset[1],
+        ],
+        axis_x: [
+            linear[0][0] * geometry.half[0],
+            linear[1][0] * geometry.half[0],
+        ],
+        axis_y: [
+            linear[0][1] * geometry.half[1],
+            linear[1][1] * geometry.half[1],
+        ],
+        uv: geometry.uv,
+        color: [
+            srgb_to_linear(color[0]),
+            srgb_to_linear(color[1]),
+            srgb_to_linear(color[2]),
+            color[3],
+        ],
+        flags: if geometry.tiled { FLAG_TILED } else { 0 },
+        tile_repeat: geometry.tile_repeat,
+        _padding: 0.0,
+    }
+}
+
+fn make_flat(center: [f32; 2], half: [f32; 2], color: [f32; 4], uv: [f32; 4]) -> Instance {
+    Instance {
+        center,
+        axis_x: [half[0], 0.0],
+        axis_y: [0.0, half[1]],
+        uv,
+        color: [
+            srgb_to_linear(color[0]),
+            srgb_to_linear(color[1]),
+            srgb_to_linear(color[2]),
+            color[3],
+        ],
+        flags: 0,
+        tile_repeat: [1.0, 1.0],
+        _padding: 0.0,
+    }
+}
+
+fn srgb_to_linear(value: f32) -> f32 {
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+trait ColorMap {
+    fn map_rgb(self, f: impl Fn(f32) -> f32) -> [f32; 4];
+}
+
+impl ColorMap for [f32; 4] {
+    fn map_rgb(self, f: impl Fn(f32) -> f32) -> [f32; 4] {
+        [f(self[0]), f(self[1]), f(self[2]), self[3]]
+    }
+}
+
+fn rotation_matrix(degrees: f32) -> [[f32; 2]; 2] {
+    let radians = degrees.to_radians();
+    let (sin, cos) = radians.sin_cos();
+    [[cos, -sin], [sin, cos]]
+}
+
+fn decode_xform(code: u8, extra: Option<&[f32; 16]>) -> Option<[[f32; 2]; 2]> {
+    if code & 0x80 != 0 {
+        let matrix = extra?;
+        return Some([[matrix[0], matrix[4]], [matrix[1], matrix[5]]]);
+    }
+    let quarter = code & 0x03;
+    let (sin, cos) = match quarter {
+        0 => (0.0, 1.0),
+        1 => (1.0, 0.0),
+        2 => (0.0, -1.0),
+        _ => (-1.0, 0.0),
+    };
+    let mirror = if code & 0x04 != 0 { -1.0 } else { 1.0 };
+    Some([[cos * mirror, -sin], [sin * mirror, cos]])
+}
+
+fn block_sort_key(world: &World, layer_values: &HashMap<i64, i64>) -> (i64, i64) {
+    world
+        .world_tilemap
+        .get("renderer")
+        .and_then(|renderer| renderer.get("sorting"))
+        .and_then(|sorting| serde_json::from_value::<Sorting>(sorting.clone()).ok())
+        .map(|sorting| sort_key(Some(&sorting), layer_values, FALLBACK_BLOCK_SORT))
+        .unwrap_or(FALLBACK_BLOCK_SORT)
+}
+
+fn sort_key(
+    sorting: Option<&Sorting>,
+    layer_values: &HashMap<i64, i64>,
+    fallback: (i64, i64),
+) -> (i64, i64) {
+    let Some(sorting) = sorting else {
+        return fallback;
+    };
+    let value = sorting
+        .layer_value
+        .or_else(|| {
+            sorting
+                .layer_id
+                .and_then(|id| layer_values.get(&id).copied())
+        })
+        .unwrap_or(fallback.0);
+    let order = sorting.order.unwrap_or(fallback.1);
+    (value, order)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Sorting {
+    #[serde(default)]
+    layer_value: Option<i64>,
+    #[serde(default)]
+    order: Option<i64>,
+    #[serde(default)]
+    layer_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct PaletteFile {
+    #[serde(default)]
+    tiles: Vec<PaletteTile>,
+    #[serde(default)]
+    tile_assets: BTreeMap<String, TileAsset>,
+}
+
+#[derive(Deserialize)]
+struct PaletteTile {
+    #[serde(default)]
+    asset: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TileAsset {
+    #[serde(default)]
+    sprite: Option<String>,
+    #[serde(default)]
+    color: Option<[f32; 4]>,
+}
+
+#[derive(Deserialize)]
+struct ChunksFile {
+    #[serde(default)]
+    chunk_width: u32,
+    #[serde(default)]
+    chunk_height: u32,
+    #[serde(default)]
+    chunks: Vec<ChunkRecord>,
+}
+
+#[derive(Deserialize)]
+struct ChunkRecord {
+    cx: i32,
+    cy: i32,
+    #[serde(default)]
+    background: Option<Background>,
+}
+
+#[derive(Deserialize)]
+struct Background {
+    #[serde(default)]
+    object: Option<i64>,
+    #[serde(default)]
+    sprite: Option<String>,
+    #[serde(default)]
+    color: Option<[f32; 4]>,
+    #[serde(default)]
+    sorting: Option<Sorting>,
+    #[serde(default)]
+    draw_mode: Option<String>,
+    #[serde(default)]
+    size: Option<[f32; 2]>,
+    #[serde(default)]
+    position: Option<[f32; 3]>,
+}
+
+#[derive(Deserialize)]
+struct LiquidsFile {
+    #[serde(default)]
+    liquids: Vec<Liquid>,
+    #[serde(default = "default_surface_rule")]
+    surface_rule: SurfaceRule,
+}
+
+#[derive(Deserialize)]
+struct Liquid {
+    #[serde(default)]
+    swatch: Option<String>,
+    #[serde(default)]
+    start_color: Option<[f32; 4]>,
+    #[serde(default)]
+    sorting: Option<Sorting>,
+}
+
+#[derive(Deserialize)]
+struct SurfaceRule {
+    #[serde(default = "default_cell_size")]
+    cell_size: f32,
+    #[serde(default = "default_surface_height")]
+    surface_height: f32,
+    #[serde(default = "default_surface_offset")]
+    surface_offset_y: f32,
+}
+
+fn default_surface_rule() -> SurfaceRule {
+    SurfaceRule {
+        cell_size: default_cell_size(),
+        surface_height: default_surface_height(),
+        surface_offset_y: default_surface_offset(),
+    }
+}
+
+fn default_cell_size() -> f32 {
+    1.25
+}
+
+fn default_surface_height() -> f32 {
+    0.625
+}
+
+fn default_surface_offset() -> f32 {
+    -0.3125
+}
+
+#[derive(Deserialize)]
+struct SpriteInfo {
+    #[serde(default)]
+    png: Option<String>,
+    #[serde(default)]
+    rect: [f32; 4],
+    #[serde(default)]
+    texture_rect: Option<[f32; 4]>,
+    #[serde(default)]
+    texture_rect_offset: Option<[f32; 2]>,
+    #[serde(default)]
+    pivot: [f32; 2],
+    #[serde(default)]
+    pixels_per_unit: f32,
+    #[serde(default)]
+    png_rect: Option<[f32; 4]>,
+}
+
+#[derive(Deserialize)]
+struct ObjectRecord {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    base_name: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    active_in_hierarchy: bool,
+    #[serde(default)]
+    position: [f32; 3],
+    #[serde(default)]
+    euler_z: f32,
+    #[serde(default = "one_scale")]
+    lossy_scale: [f32; 3],
+    #[serde(default)]
+    components: Vec<Component>,
+}
+
+fn one_scale() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+#[derive(Deserialize)]
+struct Component {
+    #[serde(rename = "type")]
+    type_name: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(rename = "$error", default)]
+    error: Option<String>,
+    #[serde(default)]
+    sprite: Option<String>,
+    #[serde(default)]
+    color: Option<[f32; 4]>,
+    #[serde(default)]
+    flip_x: bool,
+    #[serde(default)]
+    flip_y: bool,
+    #[serde(default)]
+    draw_mode: Option<String>,
+    #[serde(default)]
+    size: Option<[f32; 2]>,
+    #[serde(default)]
+    sorting: Option<Sorting>,
+}
+
+#[derive(Deserialize)]
+struct TilemapRecord {
+    #[serde(default)]
+    position: [f32; 3],
+    #[serde(default = "one_scale")]
+    lossy_scale: [f32; 3],
+    #[serde(default)]
+    tile_anchor: [f32; 3],
+    #[serde(default)]
+    color: Option<[f32; 4]>,
+    #[serde(default)]
+    renderer: TilemapRenderer,
+    #[serde(default)]
+    cells: Vec<Vec<Value>>,
+}
+
+#[derive(Deserialize)]
+struct TilemapRenderer {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    sorting: Option<Sorting>,
+}
+
+impl Default for TilemapRenderer {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sorting: None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+struct TilemapCell<'a> {
+    x: f32,
+    y: f32,
+    asset: &'a str,
+    code: u8,
+    color: Option<[f32; 4]>,
+    matrix: Option<[f32; 16]>,
+}
+
+fn parse_tilemap_cell(cell: &[Value]) -> Option<TilemapCell<'_>> {
+    let x = cell.first()?.as_f64()? as f32;
+    let y = cell.get(1)?.as_f64()? as f32;
+    let asset = cell.get(2)?.as_str()?;
+    let code = cell.get(3)?.as_u64()? as u8;
+    let color = cell.get(4).and_then(color_from_value);
+    let matrix = cell.get(5).and_then(|value| {
+        let values = value.as_array()?;
+        if values.len() != 16 {
+            return None;
+        }
+        let mut matrix = [0.0f32; 16];
+        for (slot, value) in matrix.iter_mut().zip(values) {
+            *slot = value.as_f64()? as f32;
+        }
+        Some(matrix)
+    });
+    Some(TilemapCell {
+        x,
+        y,
+        asset,
+        code,
+        color,
+        matrix,
+    })
+}
+
+fn multiply_colors(colors: [Option<[f32; 4]>; 3]) -> [f32; 4] {
+    let mut out = [1.0, 1.0, 1.0, 1.0];
+    for color in colors.into_iter().flatten() {
+        for (slot, value) in out.iter_mut().zip(color) {
+            *slot *= value;
+        }
+    }
+    out
+}
+
+fn color_from_value(value: &Value) -> Option<[f32; 4]> {
+    let values = value.as_array()?;
+    if values.len() < 3 {
+        return None;
+    }
+    Some([
+        values[0].as_f64()? as f32,
+        values[1].as_f64()? as f32,
+        values[2].as_f64()? as f32,
+        values.get(3).and_then(Value::as_f64).unwrap_or(1.0) as f32,
+    ])
+}
+
+fn read_extra_xforms(export: &Export) -> Result<HashMap<(i32, i32), [f32; 16]>, SceneError> {
+    let records: Vec<ExtraXform> = read_jsonl(export, "tile_xform_extra.jsonl")?;
+    let mut map = HashMap::new();
+    for record in records {
+        map.insert((record.x, record.y), record.m);
+    }
+    Ok(map)
+}
+
+#[derive(Deserialize)]
+struct ExtraXform {
+    x: i32,
+    y: i32,
+    m: [f32; 16],
+}
+
+fn liquid_color(export: &Export, liquid: &Liquid, warnings: &mut Vec<String>) -> [f32; 4] {
+    if let Some(swatch) = &liquid.swatch
+        && let Ok(bytes) = export.read_file(swatch)
+        && let Ok(image) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+    {
+        let image = image.to_rgba8();
+        let mut rgb = [0.0f64; 3];
+        let mut alpha_sum = 0.0f64;
+        let mut alpha_count = 0u64;
+        for pixel in image.pixels() {
+            let alpha = f64::from(pixel[3]) / 255.0;
+            if alpha <= 0.0 {
+                continue;
+            }
+            for (slot, channel) in rgb.iter_mut().zip(pixel.0[..3].iter()) {
+                *slot += f64::from(*channel) / 255.0 * alpha;
+            }
+            alpha_sum += alpha;
+            alpha_count += 1;
+        }
+        if alpha_sum > 0.0 {
+            return [
+                (rgb[0] / alpha_sum) as f32,
+                (rgb[1] / alpha_sum) as f32,
+                (rgb[2] / alpha_sum) as f32,
+                (alpha_sum / alpha_count as f64) as f32,
+            ];
+        }
+        warnings.push(format!("liquid swatch {swatch} is fully transparent"));
+    }
+    liquid.start_color.unwrap_or([0.3, 0.5, 0.9, 0.8])
+}
+
+struct Atlas {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    entries: HashMap<String, AtlasEntry>,
+}
+
+#[derive(Clone, Copy)]
+struct AtlasEntry {
+    uv: [f32; 4],
+    source_size: [u32; 2],
+}
+
+fn build_atlas(
+    export: &Export,
+    sprites: &BTreeMap<String, SpriteInfo>,
+    warnings: &mut Vec<String>,
+) -> Result<(Atlas, HashMap<String, SpriteRef>), SceneError> {
+    let mut images: BTreeMap<String, RgbaImage> = BTreeMap::new();
+    let mut missing = 0usize;
+    for info in sprites.values() {
+        let Some(path) = &info.png else {
+            continue;
+        };
+        if images.contains_key(path) {
+            continue;
+        }
+        match export.read_file(path) {
+            Ok(bytes) => {
+                let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                    .map_err(|source| SceneError::Image {
+                        path: path.clone(),
+                        source,
+                    })?
+                    .to_rgba8();
+                images.insert(path.clone(), image);
+            }
+            Err(ExportError::MissingFile(_)) => {
+                missing += 1;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if missing > 0 {
+        warnings.push(format!("{missing} sprite PNGs are missing"));
+    }
+
+    let mut white = RgbaImage::new(1, 1);
+    white.put_pixel(0, 0, image::Rgba([255, 255, 255, 255]));
+    images.insert(WHITE_KEY.to_owned(), white);
+
+    let atlas = pack_atlas(&images)?;
+    let mut refs = HashMap::new();
+    for (key, info) in sprites {
+        let (Some(png), Some(png_rect), Some(entry)) = (
+            info.png.as_ref(),
+            info.png_rect,
+            info.png.as_ref().and_then(|path| atlas.entries.get(path)),
+        ) else {
+            continue;
+        };
+        if info.pixels_per_unit <= 0.0 || png.is_empty() {
+            continue;
+        }
+        let base_rect = info.texture_rect.unwrap_or(info.rect);
+        let offset = if info.texture_rect.is_some() {
+            info.texture_rect_offset.unwrap_or([0.0, 0.0])
+        } else {
+            [0.0, 0.0]
+        };
+        refs.insert(
+            key.clone(),
+            SpriteRef {
+                uv: entry.uv,
+                source_size: entry.source_size,
+                rect: info.rect,
+                base_rect,
+                png_rect,
+                offset,
+                pivot: info.pivot,
+                ppu: info.pixels_per_unit,
+            },
+        );
+    }
+
+    Ok((atlas, refs))
+}
+
+fn pack_atlas(images: &BTreeMap<String, RgbaImage>) -> Result<Atlas, SceneError> {
+    for size in ATLAS_SIZES {
+        if let Some((entries, pixels)) = try_pack(size, images) {
+            return Ok(Atlas {
+                width: size,
+                height: size,
+                pixels,
+                entries,
+            });
+        }
+    }
+    Err(SceneError::AtlasFull)
+}
+
+fn try_pack(
+    size: u32,
+    images: &BTreeMap<String, RgbaImage>,
+) -> Option<(HashMap<String, AtlasEntry>, Vec<u8>)> {
+    let mut ordered: Vec<(&String, &RgbaImage)> = images.iter().collect();
+    ordered.sort_by_key(|(path, image)| (std::cmp::Reverse(image.height()), path.as_str()));
+
+    let mut placements: Vec<(&String, &RgbaImage, u32, u32)> = Vec::new();
+    let mut x = ATLAS_PAD;
+    let mut y = ATLAS_PAD;
+    let mut shelf_height = 0u32;
+    for (path, image) in ordered {
+        let width = image.width();
+        let height = image.height();
+        if width == 0
+            || height == 0
+            || width + ATLAS_PAD * 2 > size
+            || height + ATLAS_PAD * 2 > size
+        {
+            return None;
+        }
+        if x + width + ATLAS_PAD > size {
+            x = ATLAS_PAD;
+            y += shelf_height + ATLAS_PAD;
+            shelf_height = 0;
+        }
+        if y + height + ATLAS_PAD > size {
+            return None;
+        }
+        placements.push((path, image, x, y));
+        x += width + ATLAS_PAD;
+        shelf_height = shelf_height.max(height);
+    }
+
+    let mut pixels = vec![0u8; (size as usize) * (size as usize) * 4];
+    let mut entries = HashMap::new();
+    for (path, image, px, py) in placements {
+        let width = image.width();
+        let height = image.height();
+        for row in 0..height {
+            let src = (row * width * 4) as usize;
+            let dst = (((py + row) * size + px) * 4) as usize;
+            pixels[dst..dst + width as usize * 4]
+                .copy_from_slice(&image.as_raw()[src..src + width as usize * 4]);
+        }
+        let u0 = (px as f32 + 0.5) / size as f32;
+        let u1 = ((px + width) as f32 - 0.5) / size as f32;
+        let v_bottom = ((py + height) as f32 - 0.5) / size as f32;
+        let v_top = (py as f32 + 0.5) / size as f32;
+        entries.insert(
+            path.clone(),
+            AtlasEntry {
+                uv: [u0, v_bottom, u1, v_top],
+                source_size: [width, height],
+            },
+        );
+    }
+    Some((entries, pixels))
+}
+
+fn read_json<T: DeserializeOwned>(export: &Export, path: &str) -> Result<T, SceneError> {
+    let bytes = export.read_file(path)?;
+    serde_json::from_slice(&bytes).map_err(|source| SceneError::Json {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+fn read_jsonl<T: DeserializeOwned>(export: &Export, path: &str) -> Result<Vec<T>, SceneError> {
+    let bytes = export.read_file(path)?;
+    let mut out = Vec::new();
+    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        if line.iter().all(|byte| byte.is_ascii_whitespace()) {
+            continue;
+        }
+        let value = serde_json::from_slice(line).map_err(|source| SceneError::JsonLine {
+            path: path.to_owned(),
+            line: index + 1,
+            source,
+        })?;
+        out.push(value);
+    }
+    Ok(out)
+}
+
+fn read_bytes(export: &Export, path: &str) -> Result<Vec<u8>, SceneError> {
+    Ok(export.read_file(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SYNTHETIC: &[u8] = include_bytes!("../../../fixtures/synthetic.cuwe.zip");
+
+    #[test]
+    fn builds_the_synthetic_scene() {
+        let export = Export::open_zip(SYNTHETIC).expect("fixture opens");
+        let scene = build_scene(&export).expect("scene builds");
+        assert_eq!(scene.width, 128);
+        assert_eq!(scene.height, 128);
+        assert_eq!(scene.stats.block_instances, 11_265);
+        assert_eq!(scene.stats.liquid_instances, 217);
+        assert_eq!(scene.stats.object_instances, 4);
+        assert_eq!(scene.stats.background_instances, 4);
+        assert_eq!(scene.stats.tilemap_instances, 135);
+        assert_eq!(scene.stats.chunks, 4);
+        assert!(scene.stats.atlas_sprites >= 13);
+        assert_eq!(scene.atlas_width, 512);
+        assert!(!scene.below.is_empty());
+        assert!(!scene.above.is_empty());
+    }
+}

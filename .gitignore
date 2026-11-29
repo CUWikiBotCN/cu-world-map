@@ -16,9 +16,9 @@ _ref/
 tools/
 .cache/
 
-# Browser automation artifacts
+# Browser automation artifacts and local screenshots
 .playwright-cli/
-phase1.png
+/*.png
 
 # Editors and OS
 .DS_Store

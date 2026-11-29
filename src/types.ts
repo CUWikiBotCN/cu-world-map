@@ -79,3 +79,24 @@ export interface ExportSummary {
   render: RenderSummary
   warnings: string[]
 }
+
+export interface SceneStats {
+  block_instances: number
+  liquid_instances: number
+  background_instances: number
+  object_instances: number
+  tilemap_instances: number
+  atlas_sprites: number
+  atlas_width: number
+  atlas_height: number
+  atlas_bytes: number
+  chunks: number
+}
+
+export interface ViewerStats {
+  camera: [number, number]
+  pixels_per_unit: number
+  visible_chunks: number
+  chunk_total: number
+  scene: SceneStats
+}

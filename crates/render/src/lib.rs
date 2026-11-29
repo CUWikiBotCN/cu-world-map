@@ -4,5 +4,11 @@
 //! reuse the same scene data. Compute shaders, if added, stay optional.
 
 pub mod camera;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod headless;
+pub mod renderer;
+pub mod scene;
 
 pub use camera::ViewCamera;
+pub use renderer::Renderer;
+pub use scene::{Scene, SceneError, SceneStats, build_scene};

@@ -1,0 +1,127 @@
+//! Native-only offscreen rendering. Used for tests and image comparisons.
+
+use crate::ViewCamera;
+use crate::renderer::Renderer;
+use crate::scene::Scene;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HeadlessError {
+    #[error("no GPU adapter: {0}")]
+    Adapter(String),
+    #[error("GPU device: {0}")]
+    Device(String),
+    #[error("readback mapping: {0}")]
+    Map(String),
+}
+
+pub struct HeadlessRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: Renderer,
+}
+
+impl HeadlessRenderer {
+    pub fn new(scene: &Scene) -> Result<Self, HeadlessError> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            ..Default::default()
+        }))
+        .map_err(|error| HeadlessError::Adapter(error.to_string()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("cu-world-map headless"),
+            ..Default::default()
+        }))
+        .map_err(|error| HeadlessError::Device(error.to_string()))?;
+        let renderer = Renderer::new(&device, &queue, scene, wgpu::TextureFormat::Rgba8UnormSrgb);
+        Ok(Self {
+            device,
+            queue,
+            renderer,
+        })
+    }
+
+    pub fn render(
+        &mut self,
+        width: u32,
+        height: u32,
+        camera: &ViewCamera,
+    ) -> Result<Vec<u8>, HeadlessError> {
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("headless target"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bytes_per_row = (width * 4).div_ceil(256) * 256;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("headless readback"),
+            size: u64::from(bytes_per_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("headless encoder"),
+            });
+        self.renderer.draw(&mut encoder, &view, camera);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            size,
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| HeadlessError::Map(error.to_string()))?;
+        receiver
+            .recv()
+            .map_err(|error| HeadlessError::Map(error.to_string()))?
+            .map_err(|error| HeadlessError::Map(error.to_string()))?;
+
+        let data = slice
+            .get_mapped_range()
+            .map_err(|error| HeadlessError::Map(error.to_string()))?;
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height {
+            let start = (row * bytes_per_row) as usize;
+            pixels.extend_from_slice(&data[start..start + (width * 4) as usize]);
+        }
+        drop(data);
+        readback.unmap();
+        Ok(pixels)
+    }
+}

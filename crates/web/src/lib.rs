@@ -1,4 +1,11 @@
+#![cfg(target_arch = "wasm32")]
+
+use std::sync::Arc;
+
 use cu_world_map_core::Export;
+use cu_world_map_render::scene::{SceneStats, build_scene};
+use cu_world_map_render::{Renderer, ViewCamera};
+use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 /// Route Rust panics to the browser console instead of an opaque wasm trap.
@@ -9,7 +16,7 @@ pub fn start() {
 
 #[wasm_bindgen]
 pub struct CuExport {
-    inner: Export,
+    inner: Arc<Export>,
 }
 
 #[wasm_bindgen]
@@ -17,13 +24,296 @@ impl CuExport {
     #[wasm_bindgen(js_name = "openZip")]
     pub fn open_zip(bytes: &[u8]) -> Result<CuExport, JsValue> {
         Export::open_zip(bytes)
-            .map(|inner| Self { inner })
+            .map(|inner| Self {
+                inner: Arc::new(inner),
+            })
             .map_err(to_js)
     }
 
     #[wasm_bindgen(js_name = "summary")]
     pub fn summary(&self) -> Result<JsValue, JsValue> {
         serde_wasm_bindgen::to_value(self.inner.summary()).map_err(to_js)
+    }
+
+    #[wasm_bindgen(js_name = "createViewer")]
+    pub async fn create_viewer(
+        &self,
+        canvas: web_sys::HtmlCanvasElement,
+        width: u32,
+        height: u32,
+    ) -> Result<MapViewer, JsValue> {
+        MapViewer::create(self.inner.clone(), canvas, width.max(1), height.max(1))
+            .await
+            .map_err(to_js)
+    }
+}
+
+#[wasm_bindgen]
+pub struct MapViewer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    render_format: wgpu::TextureFormat,
+    renderer: Renderer,
+    camera: ViewCamera,
+    focus: [f32; 2],
+    half_width: f32,
+    half_height: f32,
+    chunk_size: u32,
+    chunk_cols: u32,
+    chunk_rows: u32,
+    scene: SceneStats,
+}
+
+#[derive(Serialize)]
+struct ViewerStats {
+    camera: [f32; 2],
+    pixels_per_unit: f32,
+    visible_chunks: u32,
+    chunk_total: u32,
+    scene: SceneStats,
+}
+
+impl MapViewer {
+    async fn create(
+        export: Arc<Export>,
+        canvas: web_sys::HtmlCanvasElement,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let scene = build_scene(&export).map_err(|error| error.to_string())?;
+        let stats = scene.stats.clone();
+        let half_width = scene.half_width;
+        let half_height = scene.half_height;
+        let chunk_size = export.world().size.chunk_size.max(1);
+        let chunk_cols = export.world().size.chunk_width;
+        let chunk_rows = export.world().size.chunk_height;
+        let focus = export
+            .world()
+            .camera
+            .as_ref()
+            .map(|camera| [camera.position[0], camera.position[1]])
+            .unwrap_or([0.0, 0.0]);
+
+        let instance = wgpu::Instance::default();
+        let surface = instance
+            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+            .map_err(|error| format!("WebGPU surface: {error}"))?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| format!("WebGPU adapter: {error}"))?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("cu-world-map"),
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| format!("WebGPU device: {error}"))?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let preferred = caps
+            .formats
+            .first()
+            .copied()
+            .ok_or("the canvas does not support any WebGPU format")?;
+        let render_format = srgb_view_format(preferred).unwrap_or(preferred);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: preferred,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Opaque),
+            view_formats: if render_format != preferred {
+                vec![render_format]
+            } else {
+                vec![]
+            },
+        };
+        surface.configure(&device, &config);
+        let renderer = Renderer::new(&device, &queue, &scene, render_format);
+
+        let mut camera = ViewCamera::new(focus, 8.0, [width as f32, height as f32]);
+        camera.clamp_center(half_width, half_height);
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            render_format,
+            renderer,
+            camera,
+            focus,
+            half_width,
+            half_height,
+            chunk_size,
+            chunk_cols,
+            chunk_rows,
+            scene: stats,
+        })
+    }
+}
+
+#[wasm_bindgen]
+impl MapViewer {
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        if width == self.config.width && height == self.config.height {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+        self.camera.viewport = [width as f32, height as f32];
+        self.camera.clamp_center(self.half_width, self.half_height);
+    }
+
+    #[wasm_bindgen(js_name = "focusCamera")]
+    pub fn focus_camera(&mut self) {
+        self.camera.center = self.focus;
+        self.camera.pixels_per_unit = 8.0;
+        self.camera.clamp_center(self.half_width, self.half_height);
+    }
+
+    pub fn fit(&mut self) {
+        let width = self.camera.viewport[0].max(1.0);
+        let height = self.camera.viewport[1].max(1.0);
+        let world_width = self.half_width * 2.0 + 8.0;
+        let world_height = self.half_height * 2.0 + 8.0;
+        self.camera.pixels_per_unit = (width / world_width).min(height / world_height);
+        self.camera.center = [0.0, 0.0];
+        self.camera.clamp_center(self.half_width, self.half_height);
+    }
+
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        self.camera.center[0] -= dx / self.camera.pixels_per_unit;
+        self.camera.center[1] += dy / self.camera.pixels_per_unit;
+        self.camera.clamp_center(self.half_width, self.half_height);
+    }
+
+    #[wasm_bindgen(js_name = "zoomAt")]
+    pub fn zoom_at(&mut self, factor: f32, x: f32, y: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let before = self.camera.screen_to_world([x, y]);
+        let next = (self.camera.pixels_per_unit * factor)
+            .clamp(self.min_pixels_per_unit(), self.max_pixels_per_unit());
+        if (next - self.camera.pixels_per_unit).abs() < f32::EPSILON {
+            return;
+        }
+        self.camera.pixels_per_unit = next;
+        self.camera.center = [
+            before[0] - (x - self.camera.viewport[0] * 0.5) / next,
+            before[1] + (y - self.camera.viewport[1] * 0.5) / next,
+        ];
+        self.camera.clamp_center(self.half_width, self.half_height);
+    }
+
+    pub fn zoom(&mut self, factor: f32) {
+        let x = self.camera.viewport[0] * 0.5;
+        let y = self.camera.viewport[1] * 0.5;
+        self.zoom_at(factor, x, y);
+    }
+
+    pub fn draw(&mut self) -> Result<(), JsValue> {
+        let frame = self.surface.get_current_texture();
+        let texture = match frame {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => return Ok(()),
+        };
+
+        let view = texture.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.render_format),
+            ..Default::default()
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("map frame"),
+            });
+        self.renderer.draw(&mut encoder, &view, &self.camera);
+        self.queue.submit(Some(encoder.finish()));
+        self.queue.present(texture);
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Result<JsValue, JsValue> {
+        let visible_chunks = self.count_visible_chunks();
+        serde_wasm_bindgen::to_value(&ViewerStats {
+            camera: self.camera.center,
+            pixels_per_unit: self.camera.pixels_per_unit,
+            visible_chunks,
+            chunk_total: self.chunk_cols.saturating_mul(self.chunk_rows),
+            scene: self.scene.clone(),
+        })
+        .map_err(to_js)
+    }
+
+    fn count_visible_chunks(&self) -> u32 {
+        let rect = self.camera.visible_rect();
+        let margin = 4.0;
+        let mut visible = 0;
+        for cy in 0..self.chunk_rows {
+            for cx in 0..self.chunk_cols {
+                let min = [
+                    cx as f32 * self.chunk_size as f32 - self.half_width,
+                    cy as f32 * self.chunk_size as f32 - self.half_height,
+                ];
+                let max = [
+                    (cx + 1) as f32 * self.chunk_size as f32 - self.half_width,
+                    (cy + 1) as f32 * self.chunk_size as f32 - self.half_height,
+                ];
+                if max[0] >= rect[0] - margin
+                    && min[0] <= rect[2] + margin
+                    && max[1] >= rect[1] - margin
+                    && min[1] <= rect[3] + margin
+                {
+                    visible += 1;
+                }
+            }
+        }
+        visible
+    }
+
+    fn min_pixels_per_unit(&self) -> f32 {
+        let width = self.camera.viewport[0].max(1.0);
+        let height = self.camera.viewport[1].max(1.0);
+        let world_width = self.half_width * 2.0 + 8.0;
+        let world_height = self.half_height * 2.0 + 8.0;
+        (width / world_width).min(height / world_height) * 0.5
+    }
+
+    fn max_pixels_per_unit(&self) -> f32 {
+        64.0
+    }
+}
+
+fn srgb_view_format(format: wgpu::TextureFormat) -> Option<wgpu::TextureFormat> {
+    match format {
+        wgpu::TextureFormat::Bgra8Unorm => Some(wgpu::TextureFormat::Bgra8UnormSrgb),
+        wgpu::TextureFormat::Rgba8Unorm => Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+        _ => None,
     }
 }
 
