@@ -456,6 +456,29 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         background_instances += 1;
     }
 
+    let containers: HashMap<i64, ContainerInfo> = objects
+        .iter()
+        .filter_map(|object| {
+            let component = object
+                .components
+                .iter()
+                .find(|component| component.type_name.ends_with("WaterContainerItem"))?;
+            let derived = component.derived.clone()?;
+            let body_sorting = object
+                .components
+                .iter()
+                .find(|component| component.type_name == "UnityEngine.SpriteRenderer")
+                .and_then(|component| component.sorting.clone());
+            Some((
+                object.id,
+                ContainerInfo {
+                    derived,
+                    body_sorting,
+                },
+            ))
+        })
+        .collect();
+
     for object in &objects {
         if !object.active_in_hierarchy {
             continue;
@@ -491,7 +514,32 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
                 continue;
             };
             let mode = component.draw_mode.as_deref().unwrap_or("Simple");
-            let geometry = sprite.geometry(mode, component.size);
+            let mut fill = None;
+            let mut color = component.color;
+            let mut sorting = component.sorting.clone();
+            if object.base_name == "LiquidFill"
+                && let Some(container) = object.parent.and_then(|id| containers.get(&id))
+            {
+                let Some(fill_amount) = container.derived.fill_amount else {
+                    continue;
+                };
+                fill = Some(fill_amount);
+                if let Some(average_color) = container.derived.average_color {
+                    color = Some(average_color);
+                }
+                if let Some(mut body_sorting) = container.body_sorting.clone() {
+                    body_sorting.order = body_sorting.order.map(|order| order - 1);
+                    sorting = Some(body_sorting);
+                }
+            }
+            let geometry = if let Some(fill_amount) = fill {
+                let Some(geometry) = sprite.geometry_fill(fill_amount) else {
+                    continue;
+                };
+                geometry
+            } else {
+                sprite.geometry(mode, component.size)
+            };
             let flip_x = if component.flip_x { -1.0 } else { 1.0 };
             let flip_y = if component.flip_y { -1.0 } else { 1.0 };
             let sx = object.lossy_scale[0] * flip_x;
@@ -510,11 +558,11 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             let instance = make_instance(
                 [object.position[0], object.position[1]],
                 linear,
-                component.color,
+                color,
                 geometry,
                 lit,
             );
-            let key = sort_key(component.sorting.as_ref(), &layer_values, (0, 0));
+            let key = sort_key(sorting.as_ref(), &layer_values, (0, 0));
             let target = if key <= block_sort {
                 &mut below
             } else {
@@ -647,6 +695,11 @@ struct SortedInstance {
     instance: Instance,
 }
 
+struct ContainerInfo {
+    derived: Derived,
+    body_sorting: Option<Sorting>,
+}
+
 #[derive(Clone, Copy)]
 struct TileRef {
     sprite: SpriteRef,
@@ -723,6 +776,36 @@ impl SpriteRef {
             tiled: false,
             tile_repeat: [1.0, 1.0],
         }
+    }
+
+    fn geometry_fill(&self, fill: f32) -> Option<Geometry> {
+        if fill <= 0.0 || self.source_size[1] == 0 {
+            return None;
+        }
+        let height = self.source_size[1];
+        let keep = ((height as f32) * fill).ceil() as u32;
+        if keep == 0 {
+            return None;
+        }
+        let keep = keep.min(height);
+        let full = self.geometry("Simple", None);
+        let v_bottom = self.uv[1];
+        let v_top = self.uv[3];
+        let v_crop_top = if keep == height || height <= 1 {
+            if height <= 1 { v_bottom } else { v_top }
+        } else {
+            v_bottom + ((keep as f32 - 1.0) / (height as f32 - 1.0)) * (v_top - v_bottom)
+        };
+        Some(Geometry {
+            center_offset: [
+                full.center_offset[0],
+                full.center_offset[1] - (height - keep) as f32 / (2.0 * self.ppu),
+            ],
+            half: [full.half[0], keep as f32 / (2.0 * self.ppu)],
+            uv: [self.uv[0], v_bottom, self.uv[2], v_crop_top],
+            tiled: false,
+            tile_repeat: [1.0, 1.0],
+        })
     }
 }
 
@@ -1010,6 +1093,8 @@ struct ObjectRecord {
     #[serde(default)]
     id: i64,
     #[serde(default)]
+    parent: Option<i64>,
+    #[serde(default)]
     base_name: String,
     #[serde(default)]
     category: String,
@@ -1071,6 +1156,16 @@ struct Component {
     volume_enabled: bool,
     #[serde(default)]
     volume_intensity: Option<f32>,
+    #[serde(default)]
+    derived: Option<Derived>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+struct Derived {
+    #[serde(default)]
+    average_color: Option<[f32; 4]>,
+    #[serde(default)]
+    fill_amount: Option<f32>,
 }
 
 #[derive(Deserialize)]
