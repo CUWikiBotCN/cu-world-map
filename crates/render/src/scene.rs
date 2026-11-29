@@ -20,6 +20,30 @@ const FALLBACK_BLOCK_SORT: (i64, i64) = (0, 1000);
 const OBJECT_CATEGORIES: [&str; 3] = ["world", "player", "scene"];
 
 pub const FLAG_TILED: u32 = 1;
+pub const FLAG_LIT: u32 = 2;
+
+/// URP 2D lighting data needed for the light map and light volumes.
+pub struct Lighting {
+    pub ambient: [f32; 3],
+    pub points: Vec<PointLight>,
+    pub volumes: Vec<PointLight>,
+    pub falloff_width: u32,
+    pub falloff_height: u32,
+    pub falloff_srgb: bool,
+    pub falloff_pixels: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub struct PointLight {
+    pub center: [f32; 2],
+    pub outer_radius: f32,
+    pub inner_radius: f32,
+    pub color: [f32; 4],
+    pub direction: [f32; 2],
+    pub inner_angle: f32,
+    pub outer_angle: f32,
+    pub falloff: f32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -59,11 +83,13 @@ pub struct Scene {
     pub atlas_width: u32,
     pub atlas_height: u32,
     pub atlas_pixels: Vec<u8>,
+    pub white_uv: [f32; 4],
     pub chunks: Vec<ChunkInstances>,
     pub below: Vec<Instance>,
     pub above: Vec<Instance>,
     pub block_sort: (i64, i64),
     pub liquid_sort: (i64, i64),
+    pub lighting: Option<Lighting>,
     pub stats: SceneStats,
     pub warnings: Vec<String>,
 }
@@ -91,6 +117,10 @@ pub struct SceneStats {
     pub atlas_height: u32,
     pub atlas_bytes: u64,
     pub chunks: u64,
+    pub lights: u64,
+    pub volume_lights: u64,
+    pub falloff_bytes: u64,
+    pub lighting_available: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -127,8 +157,19 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
     let chunks_file: ChunksFile = read_json(export, "chunks.json")?;
     let liquids: LiquidsFile = read_json(export, "liquids.json")?;
     let sprites: BTreeMap<String, SpriteInfo> = read_json(export, "sprites.json")?;
+    let materials: BTreeMap<String, Value> = read_json(export, "materials.json")?;
     let objects: Vec<ObjectRecord> = read_jsonl(export, "objects.jsonl")?;
     let tilemaps: Vec<TilemapRecord> = read_jsonl(export, "tilemaps.jsonl")?;
+
+    let block_lit = is_material_lit(
+        &materials,
+        world
+            .world_tilemap
+            .get("renderer")
+            .and_then(|renderer| renderer.get("material"))
+            .and_then(Value::as_str),
+    );
+    let lighting = build_lighting(export, world, &objects, &mut warnings)?;
 
     let layer_values: HashMap<i64, i64> = world
         .sorting_layers
@@ -229,9 +270,15 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
                     let linear = decode_xform(code, extra_xforms.get(&(x as i32, y as i32)))
                         .unwrap_or([[1.0, 0.0], [0.0, 1.0]]);
                     let geometry = tile.sprite.geometry("Simple", None);
-                    make_instance(center, linear, tile.color, geometry)
+                    make_instance(center, linear, tile.color, geometry, block_lit)
                 }
-                None => make_flat(center, [0.5, 0.5], [0.5, 0.5, 0.5, 1.0], white_uv),
+                None => make_flat(
+                    center,
+                    [0.5, 0.5],
+                    [0.5, 0.5, 0.5, 1.0],
+                    white_uv,
+                    block_lit,
+                ),
             };
             chunk_builders
                 .entry(((x / chunk_size) as i32, (y / chunk_size) as i32))
@@ -261,6 +308,11 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         .liquids
         .iter()
         .map(|liquid| liquid_color(export, liquid, &mut warnings))
+        .collect();
+    let liquid_lit: Vec<bool> = liquids
+        .liquids
+        .iter()
+        .map(|liquid| is_material_lit(&materials, liquid.material.as_deref()))
         .collect();
     let rule = &liquids.surface_rule;
     let cell_size = rule.cell_size.max(0.01);
@@ -298,7 +350,13 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
                 (cell_size, 0.0)
             };
             let center = [x as f32 - half_w + 0.5, y as f32 - half_h + 0.5 + offset];
-            let instance = make_flat(center, [cell_size * 0.5, height * 0.5], color, white_uv);
+            let instance = make_flat(
+                center,
+                [cell_size * 0.5, height * 0.5],
+                color,
+                white_uv,
+                liquid_lit.get(kind).copied().unwrap_or(true),
+            );
             chunk_builders
                 .entry(((x / chunk_size) as i32, (y / chunk_size) as i32))
                 .or_insert_with(|| ChunkBuilder {
@@ -380,11 +438,13 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             .unwrap_or([chunk_size as f32, chunk_size as f32]);
         let mode = background.draw_mode.as_deref().unwrap_or("Simple");
         let geometry = sprite.geometry(mode, Some(size));
+        let lit = is_material_lit(&materials, background.material.as_deref());
         let instance = make_instance(
             position,
             [[1.0, 0.0], [0.0, 1.0]],
             background.color,
             geometry,
+            lit,
         );
         let key = sort_key(
             background.sorting.as_ref(),
@@ -446,11 +506,13 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             {
                 continue;
             }
+            let lit = is_material_lit(&materials, component.material.as_deref());
             let instance = make_instance(
                 [object.position[0], object.position[1]],
                 linear,
                 component.color,
                 geometry,
+                lit,
             );
             let key = sort_key(component.sorting.as_ref(), &layer_values, (0, 0));
             let target = if key <= block_sort {
@@ -478,6 +540,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             &mut above
         };
         let base_color = record.color;
+        let lit = is_material_lit(&materials, record.renderer.material.as_deref());
         for cell in &record.cells {
             let Some(cell) = parse_tilemap_cell(cell) else {
                 continue;
@@ -507,7 +570,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             ];
             let color = multiply_colors([base_color, cell.color, asset.color]);
             let geometry = sprite.geometry("Simple", None);
-            let instance = make_instance(position, scaled, Some(color), geometry);
+            let instance = make_instance(position, scaled, Some(color), geometry, lit);
             target.push(SortedInstance { key, tie, instance });
             tie += 1;
             tilemap_instances += 1;
@@ -537,6 +600,16 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         atlas_height: atlas.height,
         atlas_bytes: atlas.pixels.len() as u64,
         chunks: chunks.len() as u64,
+        lights: lighting
+            .as_ref()
+            .map_or(0, |value| value.points.len() as u64),
+        volume_lights: lighting
+            .as_ref()
+            .map_or(0, |value| value.volumes.len() as u64),
+        falloff_bytes: lighting
+            .as_ref()
+            .map_or(0, |value| value.falloff_pixels.len() as u64),
+        lighting_available: lighting.is_some(),
     };
 
     Ok(Scene {
@@ -548,11 +621,13 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         atlas_width: atlas.width,
         atlas_height: atlas.height,
         atlas_pixels: atlas.pixels,
+        white_uv,
         chunks,
         below,
         above,
         block_sort,
         liquid_sort,
+        lighting,
         stats,
         warnings,
     })
@@ -656,9 +731,14 @@ fn make_instance(
     linear: [[f32; 2]; 2],
     color: Option<[f32; 4]>,
     geometry: Geometry,
+    lit: bool,
 ) -> Instance {
     let color = color.unwrap_or([1.0, 1.0, 1.0, 1.0]);
     let offset = geometry.center_offset;
+    let mut flags = if geometry.tiled { FLAG_TILED } else { 0 };
+    if lit {
+        flags |= FLAG_LIT;
+    }
     Instance {
         center: [
             position[0] + linear[0][0] * offset[0] + linear[0][1] * offset[1],
@@ -679,13 +759,19 @@ fn make_instance(
             srgb_to_linear(color[2]),
             color[3],
         ],
-        flags: if geometry.tiled { FLAG_TILED } else { 0 },
+        flags,
         tile_repeat: geometry.tile_repeat,
         _padding: 0.0,
     }
 }
 
-fn make_flat(center: [f32; 2], half: [f32; 2], color: [f32; 4], uv: [f32; 4]) -> Instance {
+fn make_flat(
+    center: [f32; 2],
+    half: [f32; 2],
+    color: [f32; 4],
+    uv: [f32; 4],
+    lit: bool,
+) -> Instance {
     Instance {
         center,
         axis_x: [half[0], 0.0],
@@ -697,7 +783,7 @@ fn make_flat(center: [f32; 2], half: [f32; 2], color: [f32; 4], uv: [f32; 4]) ->
             srgb_to_linear(color[2]),
             color[3],
         ],
-        flags: 0,
+        flags: if lit { FLAG_LIT } else { 0 },
         tile_repeat: [1.0, 1.0],
         _padding: 0.0,
     }
@@ -830,6 +916,8 @@ struct Background {
     #[serde(default)]
     sprite: Option<String>,
     #[serde(default)]
+    material: Option<String>,
+    #[serde(default)]
     color: Option<[f32; 4]>,
     #[serde(default)]
     sorting: Option<Sorting>,
@@ -853,6 +941,8 @@ struct LiquidsFile {
 struct Liquid {
     #[serde(default)]
     swatch: Option<String>,
+    #[serde(default)]
+    material: Option<String>,
     #[serde(default)]
     start_color: Option<[f32; 4]>,
     #[serde(default)]
@@ -887,6 +977,14 @@ fn default_surface_height() -> f32 {
 
 fn default_surface_offset() -> f32 {
     -0.3125
+}
+
+#[derive(Deserialize)]
+struct TextureInfo {
+    #[serde(default)]
+    png: Option<String>,
+    #[serde(default = "default_true")]
+    srgb: bool,
 }
 
 #[derive(Deserialize)]
@@ -942,6 +1040,8 @@ struct Component {
     #[serde(default)]
     sprite: Option<String>,
     #[serde(default)]
+    material: Option<String>,
+    #[serde(default)]
     color: Option<[f32; 4]>,
     #[serde(default)]
     flip_x: bool,
@@ -953,6 +1053,24 @@ struct Component {
     size: Option<[f32; 2]>,
     #[serde(default)]
     sorting: Option<Sorting>,
+    #[serde(default)]
+    light_type: Option<String>,
+    #[serde(default)]
+    intensity: Option<f32>,
+    #[serde(default)]
+    inner_radius: Option<f32>,
+    #[serde(default)]
+    outer_radius: Option<f32>,
+    #[serde(default)]
+    inner_angle: Option<f32>,
+    #[serde(default)]
+    outer_angle: Option<f32>,
+    #[serde(default)]
+    falloff_intensity: Option<f32>,
+    #[serde(default)]
+    volume_enabled: bool,
+    #[serde(default)]
+    volume_intensity: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -976,6 +1094,8 @@ struct TilemapRenderer {
     #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default)]
+    material: Option<String>,
+    #[serde(default)]
     sorting: Option<Sorting>,
 }
 
@@ -983,6 +1103,7 @@ impl Default for TilemapRenderer {
     fn default() -> Self {
         Self {
             enabled: true,
+            material: None,
             sorting: None,
         }
     }
@@ -1262,6 +1383,157 @@ fn try_pack(
     Some((entries, pixels))
 }
 
+fn is_material_lit(materials: &BTreeMap<String, Value>, key: Option<&str>) -> bool {
+    let Some(material) = key.and_then(|key| materials.get(key)) else {
+        return true;
+    };
+    if let Some(info) = material.get("shader_info")
+        && let Some(lit) = info.get("lit_2d").and_then(Value::as_bool)
+    {
+        return lit;
+    }
+    let shader = material.get("shader").and_then(Value::as_str).unwrap_or("");
+    shader.contains("Lit") && !shader.contains("Unlit")
+}
+
+fn build_lighting(
+    export: &Export,
+    world: &World,
+    objects: &[ObjectRecord],
+    warnings: &mut Vec<String>,
+) -> Result<Option<Lighting>, SceneError> {
+    let Some(render) = world.render.as_ref() else {
+        return Ok(None);
+    };
+    let Some(falloff_key) = render.falloff_lookup.as_ref() else {
+        warnings.push("render.falloff_lookup is missing; lighting is unavailable".to_owned());
+        return Ok(None);
+    };
+    let textures: BTreeMap<String, TextureInfo> = match read_json(export, "textures.json") {
+        Ok(textures) => textures,
+        Err(SceneError::Export(ExportError::MissingFile(_))) => {
+            warnings.push("textures.json is missing; lighting is unavailable".to_owned());
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(info) = textures.get(falloff_key) else {
+        warnings.push(format!(
+            "texture {falloff_key} is missing from textures.json; lighting is unavailable"
+        ));
+        return Ok(None);
+    };
+    let Some(png) = info.png.as_ref() else {
+        warnings.push(format!(
+            "texture {falloff_key} has no PNG; lighting is unavailable"
+        ));
+        return Ok(None);
+    };
+    let bytes = match export.read_file(png) {
+        Ok(bytes) => bytes,
+        Err(ExportError::MissingFile(_)) => {
+            warnings.push(format!(
+                "falloff texture {png} is missing; lighting is unavailable"
+            ));
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .map_err(|source| SceneError::Image {
+            path: png.clone(),
+            source,
+        })?
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        warnings.push("falloff lookup texture is empty; lighting is unavailable".to_owned());
+        return Ok(None);
+    }
+    let mut falloff_pixels = Vec::with_capacity((width * height * 4) as usize);
+    for row in (0..height).rev() {
+        let start = (row * width * 4) as usize;
+        falloff_pixels.extend_from_slice(&image.as_raw()[start..start + width as usize * 4]);
+    }
+
+    let mut ambient = [0.0f32; 3];
+    let mut points = Vec::new();
+    let mut volumes = Vec::new();
+    for object in objects {
+        if !object.active_in_hierarchy
+            || !OBJECT_CATEGORIES.contains(&object.category.as_str())
+            || object
+                .components
+                .iter()
+                .any(|component| component.type_name == "WWMRLight")
+        {
+            continue;
+        }
+        for component in &object.components {
+            if !component.type_name.ends_with("Light2D") || component.enabled == Some(false) {
+                continue;
+            }
+            let color = component.color.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let intensity = component.intensity.unwrap_or(1.0);
+            let value = [
+                color[0] * intensity * color[3],
+                color[1] * intensity * color[3],
+                color[2] * intensity * color[3],
+            ];
+            match component.light_type.as_deref() {
+                Some("Global") => {
+                    ambient[0] += value[0];
+                    ambient[1] += value[1];
+                    ambient[2] += value[2];
+                }
+                Some("Point") => {
+                    let outer_radius = component.outer_radius.unwrap_or(0.0);
+                    if outer_radius <= 0.0 {
+                        continue;
+                    }
+                    let inner_radius = component
+                        .inner_radius
+                        .unwrap_or(0.0)
+                        .min(outer_radius * 0.999);
+                    let radians = object.euler_z.to_radians();
+                    let direction = [-radians.sin(), radians.cos()];
+                    let light = PointLight {
+                        center: [object.position[0], object.position[1]],
+                        outer_radius,
+                        inner_radius,
+                        color: [value[0], value[1], value[2], 1.0],
+                        direction,
+                        inner_angle: component.inner_angle.unwrap_or(0.0) / 360.0,
+                        outer_angle: component.outer_angle.unwrap_or(360.0) / 360.0,
+                        falloff: component.falloff_intensity.unwrap_or(0.5),
+                    };
+                    points.push(light);
+                    if component.volume_enabled
+                        && let Some(volume) =
+                            component.volume_intensity.filter(|value| *value > 0.0)
+                    {
+                        volumes.push(PointLight {
+                            color: [value[0] * volume, value[1] * volume, value[2] * volume, 1.0],
+                            ..light
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(Some(Lighting {
+        ambient,
+        points,
+        volumes,
+        falloff_width: width,
+        falloff_height: height,
+        falloff_srgb: info.srgb,
+        falloff_pixels,
+    }))
+}
+
 fn read_json<T: DeserializeOwned>(export: &Export, path: &str) -> Result<T, SceneError> {
     let bytes = export.read_file(path)?;
     serde_json::from_slice(&bytes).map_err(|source| SceneError::Json {
@@ -1311,6 +1583,8 @@ mod tests {
         assert_eq!(scene.stats.chunks, 4);
         assert!(scene.stats.atlas_sprites >= 13);
         assert_eq!(scene.atlas_width, 512);
+        assert!(scene.lighting.is_none());
+        assert!(!scene.stats.lighting_available);
         assert!(!scene.below.is_empty());
         assert!(!scene.above.is_empty());
     }

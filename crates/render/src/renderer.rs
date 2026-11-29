@@ -1,16 +1,19 @@
 //! wgpu resources and draw order for the map.
 //!
-//! Everything the core renderer needs uses a render pipeline; no compute pass
-//! and no per-object JavaScript calls. A WebGL fallback can reuse the same
-//! scene instances.
+//! Core map drawing uses render pipelines only; no compute pass and no
+//! per-object JavaScript calls. Lighting uses the same approach: point lights
+//! are drawn additively into a small linear light map, then lit sprites sample
+//! it. A WebGL fallback can reuse the same scene instances.
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use crate::ViewCamera;
-use crate::scene::{Instance, Scene};
+use crate::scene::{Instance, Lighting, PointLight, Scene};
 
 const CULL_MARGIN: f32 = 4.0;
+const LIGHT_PPU: f32 = 2.0;
+const MAX_LIGHT_MAP: u32 = 2048;
 
 pub struct Renderer {
     device: wgpu::Device,
@@ -18,12 +21,19 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     liquid_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
+    light_pipeline: wgpu::RenderPipeline,
+    volume_pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     blit_layout: wgpu::BindGroupLayout,
+    light_map_layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
+    light_uniform: wgpu::Buffer,
+    volume_uniform: wgpu::Buffer,
     _atlas: wgpu::Texture,
     _sampler: wgpu::Sampler,
+    _falloff: Option<wgpu::Texture>,
     chunks: Vec<ChunkGpu>,
+    backdrop: wgpu::Buffer,
     below: Option<wgpu::Buffer>,
     below_count: u32,
     above: Option<wgpu::Buffer>,
@@ -33,6 +43,18 @@ pub struct Renderer {
     has_liquids: bool,
     render_format: wgpu::TextureFormat,
     liquid_layer: Option<LiquidLayer>,
+    lighting_available: bool,
+    lighting_enabled: bool,
+    ambient: wgpu::Color,
+    light_bind_group: Option<wgpu::BindGroup>,
+    volume_bind_group: Option<wgpu::BindGroup>,
+    light_instances: Option<wgpu::Buffer>,
+    light_count: u32,
+    volume_instances: Option<wgpu::Buffer>,
+    volume_count: u32,
+    light_sampler: wgpu::Sampler,
+    white_light_bind_group: wgpu::BindGroup,
+    light_map: Option<LightMapGpu>,
 }
 
 struct ChunkGpu {
@@ -51,10 +73,70 @@ struct LiquidLayer {
     bind_group: wgpu::BindGroup,
 }
 
+struct LightMapGpu {
+    width: u32,
+    height: u32,
+    world_rect: [f32; 4],
+    camera: ViewCamera,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     view: [[f32; 4]; 4],
+    light_rect: [f32; 4],
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LightUniform {
+    view: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LightInstance {
+    center: [f32; 2],
+    outer: f32,
+    inner: f32,
+    color: [f32; 4],
+    direction: [f32; 2],
+    angles: [f32; 2],
+    falloff: f32,
+    _padding: f32,
+}
+
+impl LightInstance {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32,
+            2 => Float32,
+            3 => Float32x4,
+            4 => Float32x2,
+            5 => Float32x2,
+            6 => Float32,
+        ],
+    };
+
+    fn new(light: &PointLight) -> Self {
+        Self {
+            center: light.center,
+            outer: light.outer_radius,
+            inner: light.inner_radius,
+            color: light.color,
+            direction: light.direction,
+            angles: [light.inner_angle, light.outer_angle],
+            falloff: light.falloff,
+            _padding: 0.0,
+        }
+    }
 }
 
 impl Renderer {
@@ -112,13 +194,25 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let light_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light uniforms"),
+            size: std::mem::size_of::<LightUniform>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let volume_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("volume light uniforms"),
+            size: std::mem::size_of::<LightUniform>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("map bind group layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -163,13 +257,60 @@ impl Renderer {
             ],
         });
 
+        let light_map_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light map layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let light_pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light pass layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("map shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("map.wgsl").into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("map pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&light_map_layout)],
             immediate_size: 0,
         });
         let pipeline = create_map_pipeline(
@@ -243,6 +384,112 @@ impl Renderer {
             cache: None,
         });
 
+        let light_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("light shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("light.wgsl").into()),
+        });
+        let light_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("light pipeline layout"),
+                bind_group_layouts: &[Some(&light_pass_layout)],
+                immediate_size: 0,
+            });
+        let light_pipeline = create_light_pipeline(
+            device,
+            &light_pipeline_layout,
+            &light_shader,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let volume_pipeline =
+            create_light_pipeline(device, &light_pipeline_layout, &light_shader, target_format);
+
+        let light_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("light sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let white_light_bind_group =
+            create_white_light(device, queue, &light_map_layout, &light_sampler);
+
+        let (lighting_available, light_bind_group, volume_bind_group, falloff_texture, ambient) =
+            if let Some(lighting) = &scene.lighting {
+                let falloff = create_falloff(device, queue, lighting);
+                let falloff_view = falloff.create_view(&wgpu::TextureViewDescriptor::default());
+                let light_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("light bind group"),
+                    layout: &light_pass_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: light_uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&falloff_view),
+                        },
+                    ],
+                });
+                let volume_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("volume light bind group"),
+                    layout: &light_pass_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: volume_uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&falloff_view),
+                        },
+                    ],
+                });
+                (
+                    true,
+                    Some(light_bind_group),
+                    Some(volume_bind_group),
+                    Some(falloff),
+                    wgpu::Color {
+                        r: f64::from(lighting.ambient[0]),
+                        g: f64::from(lighting.ambient[1]),
+                        b: f64::from(lighting.ambient[2]),
+                        a: 1.0,
+                    },
+                )
+            } else {
+                (
+                    false,
+                    None,
+                    None,
+                    None,
+                    wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                )
+            };
+
+        let light_instances = scene.lighting.as_ref().and_then(|lighting| {
+            upload_light_instances(device, "light instances", &lighting.points)
+        });
+        let light_count = scene
+            .lighting
+            .as_ref()
+            .map_or(0, |lighting| lighting.points.len() as u32);
+        let volume_instances = scene.lighting.as_ref().and_then(|lighting| {
+            upload_light_instances(device, "volume light instances", &lighting.volumes)
+        });
+        let volume_count = scene
+            .lighting
+            .as_ref()
+            .map_or(0, |lighting| lighting.volumes.len() as u32);
+
         let chunks = scene
             .chunks
             .iter()
@@ -257,6 +504,21 @@ impl Renderer {
             .collect();
         let below = upload_instances(device, "below instances", &scene.below);
         let above = upload_instances(device, "above instances", &scene.above);
+        let backdrop_instance = Instance {
+            center: [0.0, 0.0],
+            axis_x: [scene.half_width, 0.0],
+            axis_y: [0.0, scene.half_height],
+            uv: scene.white_uv,
+            color: scene.background,
+            flags: 0,
+            tile_repeat: [1.0, 1.0],
+            _padding: 0.0,
+        };
+        let backdrop = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world backdrop"),
+            contents: bytemuck::bytes_of(&backdrop_instance),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
         let has_liquids = scene.chunks.iter().any(|chunk| chunk.liquid_count > 0);
 
         Self {
@@ -265,27 +527,58 @@ impl Renderer {
             pipeline,
             liquid_pipeline,
             blit_pipeline,
+            light_pipeline,
+            volume_pipeline,
             bind_group,
             blit_layout,
+            light_map_layout,
             uniforms: uniform_buffer,
+            light_uniform: light_uniform_buffer,
+            volume_uniform: volume_uniform_buffer,
             _atlas: atlas,
             _sampler: sampler,
+            _falloff: falloff_texture,
             chunks,
+            backdrop,
             below,
             below_count: scene.below.len() as u32,
             above,
             above_count: scene.above.len() as u32,
             background: wgpu::Color {
-                r: f64::from(scene.background[0]),
-                g: f64::from(scene.background[1]),
-                b: f64::from(scene.background[2]),
-                a: f64::from(scene.background[3]),
+                r: 0.0022,
+                g: 0.0034,
+                b: 0.0044,
+                a: 1.0,
             },
             liquid_above_blocks: scene.liquid_sort > scene.block_sort,
             has_liquids,
             render_format: target_format,
             liquid_layer: None,
+            lighting_available,
+            lighting_enabled: lighting_available,
+            ambient,
+            light_bind_group,
+            volume_bind_group,
+            light_instances,
+            light_count,
+            volume_instances,
+            volume_count,
+            light_sampler,
+            white_light_bind_group,
+            light_map: None,
         }
+    }
+
+    pub fn set_lighting(&mut self, enabled: bool) {
+        self.lighting_enabled = enabled && self.lighting_available;
+    }
+
+    pub fn lighting_available(&self) -> bool {
+        self.lighting_available
+    }
+
+    pub fn lighting_enabled(&self) -> bool {
+        self.lighting_enabled
     }
 
     pub fn draw(
@@ -300,20 +593,52 @@ impl Renderer {
             return;
         }
 
+        let lighting = self.lighting_available && self.lighting_enabled;
+        if self.has_liquids {
+            self.ensure_liquid_layer(width, height);
+        }
+        if lighting {
+            self.ensure_light_map(camera);
+            self.render_light_map(encoder);
+        }
+
+        let light_rect = if lighting {
+            self.light_map
+                .as_ref()
+                .map_or([0.0, 0.0, 1.0, 1.0], |map| map.world_rect)
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        };
         self.queue.write_buffer(
             &self.uniforms,
             0,
             bytemuck::bytes_of(&Uniforms {
                 view: view_matrix(camera),
+                light_rect,
+                params: [if lighting { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             }),
         );
+        if lighting && self.volume_count > 0 {
+            self.queue.write_buffer(
+                &self.volume_uniform,
+                0,
+                bytemuck::bytes_of(&LightUniform {
+                    view: view_matrix(camera),
+                }),
+            );
+        }
+
+        let visible = self.visible_chunks(camera);
+        let light_group = if lighting {
+            self.light_map
+                .as_ref()
+                .map_or(&self.white_light_bind_group, |map| &map.bind_group)
+        } else {
+            &self.white_light_bind_group
+        };
 
         if self.has_liquids {
-            self.ensure_liquid_layer(width, height);
-        }
-        let visible = self.visible_chunks(camera);
-        if self.has_liquids {
-            self.draw_liquid_layer(encoder, &visible);
+            self.draw_liquid_layer(encoder, &visible, light_group);
         }
 
         let attachment = Some(wgpu::RenderPassColorAttachment {
@@ -332,16 +657,22 @@ impl Renderer {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, light_group, &[]);
+        pass.set_vertex_buffer(0, self.backdrop.slice(..));
+        pass.draw(0..6, 0..1);
 
         draw_buffer(&mut pass, self.below.as_ref(), self.below_count);
         if !self.liquid_above_blocks {
-            self.blit_liquids(&mut pass);
+            self.blit_liquids(&mut pass, light_group);
         }
         draw_chunk_blocks(&mut pass, &visible);
         if self.liquid_above_blocks {
-            self.blit_liquids(&mut pass);
+            self.blit_liquids(&mut pass, light_group);
         }
         draw_buffer(&mut pass, self.above.as_ref(), self.above_count);
+        if lighting && self.volume_count > 0 {
+            self.draw_volume_lights(&mut pass);
+        }
     }
 
     fn ensure_liquid_layer(&mut self, width: u32, height: u32) {
@@ -400,7 +731,116 @@ impl Renderer {
         });
     }
 
-    fn draw_liquid_layer(&self, encoder: &mut wgpu::CommandEncoder, chunks: &[&ChunkGpu]) {
+    fn ensure_light_map(&mut self, camera: &ViewCamera) {
+        let rect = camera.visible_rect();
+        let world_width = (rect[2] - rect[0]).max(1e-3);
+        let world_height = (rect[3] - rect[1]).max(1e-3);
+        let scale = LIGHT_PPU
+            .min(MAX_LIGHT_MAP as f32 / world_width)
+            .min(MAX_LIGHT_MAP as f32 / world_height);
+        let width = ((world_width * scale).ceil() as u32).max(1);
+        let height = ((world_height * scale).ceil() as u32).max(1);
+        let light_camera = ViewCamera::new(
+            [(rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5],
+            width as f32 / world_width,
+            [width as f32, height as f32],
+        );
+
+        if let Some(map) = &mut self.light_map
+            && map.width == width
+            && map.height == height
+        {
+            map.world_rect = rect;
+            map.camera = light_camera;
+            return;
+        }
+
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("light map"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light map bind group"),
+            layout: &self.light_map_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.light_sampler),
+                },
+            ],
+        });
+        self.light_map = Some(LightMapGpu {
+            width,
+            height,
+            world_rect: rect,
+            camera: light_camera,
+            _texture: texture,
+            view,
+            bind_group,
+        });
+    }
+
+    fn render_light_map(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(map) = &self.light_map else {
+            return;
+        };
+        let (Some(bind_group), Some(light_instances)) = (
+            self.light_bind_group.as_ref(),
+            self.light_instances.as_ref(),
+        ) else {
+            return;
+        };
+        self.queue.write_buffer(
+            &self.light_uniform,
+            0,
+            bytemuck::bytes_of(&LightUniform {
+                view: view_matrix(&map.camera),
+            }),
+        );
+        let attachment = Some(wgpu::RenderPassColorAttachment {
+            view: &map.view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(self.ambient),
+                store: wgpu::StoreOp::Store,
+            },
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("light map pass"),
+            color_attachments: &[attachment],
+            ..Default::default()
+        });
+        if self.light_count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.light_pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.set_vertex_buffer(0, light_instances.slice(..));
+        pass.draw(0..6, 0..self.light_count);
+    }
+
+    fn draw_liquid_layer(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        chunks: &[&ChunkGpu],
+        light_group: &wgpu::BindGroup,
+    ) {
         let Some(layer) = &self.liquid_layer else {
             return;
         };
@@ -420,10 +860,11 @@ impl Renderer {
         });
         pass.set_pipeline(&self.liquid_pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, light_group, &[]);
         draw_chunk_liquids(&mut pass, chunks);
     }
 
-    fn blit_liquids(&self, pass: &mut wgpu::RenderPass<'_>) {
+    fn blit_liquids(&self, pass: &mut wgpu::RenderPass<'_>, light_group: &wgpu::BindGroup) {
         let Some(layer) = &self.liquid_layer else {
             return;
         };
@@ -432,6 +873,20 @@ impl Renderer {
         pass.draw(0..3, 0..1);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, light_group, &[]);
+    }
+
+    fn draw_volume_lights(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let (Some(bind_group), Some(instances)) = (
+            self.volume_bind_group.as_ref(),
+            self.volume_instances.as_ref(),
+        ) else {
+            return;
+        };
+        pass.set_pipeline(&self.volume_pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.set_vertex_buffer(0, instances.slice(..));
+        pass.draw(0..6, 0..self.volume_count);
     }
 
     fn visible_chunks(&self, camera: &ViewCamera) -> Vec<&ChunkGpu> {
@@ -482,6 +937,152 @@ fn create_map_pipeline(
     })
 }
 
+fn create_light_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("light pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(LightInstance::LAYOUT)],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_falloff(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    lighting: &Lighting,
+) -> wgpu::Texture {
+    let format = if lighting.falloff_srgb {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("falloff lookup"),
+        size: wgpu::Extent3d {
+            width: lighting.falloff_width,
+            height: lighting.falloff_height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &lighting.falloff_pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(lighting.falloff_width * 4),
+            rows_per_image: Some(lighting.falloff_height),
+        },
+        wgpu::Extent3d {
+            width: lighting.falloff_width,
+            height: lighting.falloff_height,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture
+}
+
+fn create_white_light(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("white light"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &[255, 255, 255, 255],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("white light bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
 fn upload_instances(
     device: &wgpu::Device,
     label: &str,
@@ -494,6 +1095,24 @@ fn upload_instances(
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytemuck::cast_slice(instances),
+            usage: wgpu::BufferUsages::VERTEX,
+        }),
+    )
+}
+
+fn upload_light_instances(
+    device: &wgpu::Device,
+    label: &str,
+    lights: &[PointLight],
+) -> Option<wgpu::Buffer> {
+    if lights.is_empty() {
+        return None;
+    }
+    let instances: Vec<LightInstance> = lights.iter().map(LightInstance::new).collect();
+    Some(
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(&instances),
             usage: wgpu::BufferUsages::VERTEX,
         }),
     )

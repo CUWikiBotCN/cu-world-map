@@ -98,5 +98,7 @@ export interface ViewerStats {
   pixels_per_unit: number
   visible_chunks: number
   chunk_total: number
+  lighting_available: boolean
+  lighting_enabled: boolean
   scene: SceneStats
 }

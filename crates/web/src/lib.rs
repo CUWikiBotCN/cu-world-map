@@ -72,6 +72,8 @@ struct ViewerStats {
     pixels_per_unit: f32,
     visible_chunks: u32,
     chunk_total: u32,
+    lighting_available: bool,
+    lighting_enabled: bool,
     scene: SceneStats,
 }
 
@@ -229,6 +231,16 @@ impl MapViewer {
         self.zoom_at(factor, x, y);
     }
 
+    #[wasm_bindgen(js_name = setLighting)]
+    pub fn set_lighting(&mut self, enabled: bool) {
+        self.renderer.set_lighting(enabled);
+    }
+
+    #[wasm_bindgen(js_name = lightingAvailable)]
+    pub fn lighting_available(&self) -> bool {
+        self.renderer.lighting_available()
+    }
+
     pub fn draw(&mut self) -> Result<(), JsValue> {
         let frame = self.surface.get_current_texture();
         let texture = match frame {
@@ -265,6 +277,8 @@ impl MapViewer {
             pixels_per_unit: self.camera.pixels_per_unit,
             visible_chunks,
             chunk_total: self.chunk_cols.saturating_mul(self.chunk_rows),
+            lighting_available: self.renderer.lighting_available(),
+            lighting_enabled: self.renderer.lighting_enabled(),
             scene: self.scene.clone(),
         })
         .map_err(to_js)

@@ -261,6 +261,13 @@ function focusCamera() {
   dirty = true
 }
 
+function toggleLighting() {
+  if (!viewer || !stats) return
+  viewer.setLighting(!stats.lighting_enabled)
+  stats = viewer.stats() as ViewerStats
+  dirty = true
+}
+
 function errorText(cause: unknown): string {
   if (typeof cause === 'string') return cause
   if (cause instanceof Error) return cause.message
@@ -342,6 +349,11 @@ function layerKind(s: ExportSummary): string {
           <div class="map-actions">
             <button type="button" onclick={focusCamera}>回到相机</button>
             <button type="button" onclick={fit}>整层</button>
+            {#if stats?.lighting_available}
+              <button type="button" onclick={toggleLighting}>
+                {stats.lighting_enabled ? '全亮' : '光照'}
+              </button>
+            {/if}
             <button type="button" onclick={openPicker}>换文件</button>
           </div>
         </div>
@@ -350,6 +362,9 @@ function layerKind(s: ExportSummary): string {
             <span>{stats.visible_chunks}/{stats.chunk_total} 区块</span>
             <span>{stats.pixels_per_unit.toFixed(2)} px/格</span>
             <span>{formatCount(stats.scene.block_instances)} 物块</span>
+            {#if stats.lighting_available}
+              <span>{stats.lighting_enabled ? '光照' : '全亮'}</span>
+            {/if}
           {:else}
             <span>准备地图…</span>
           {/if}

@@ -1,10 +1,15 @@
 struct Uniforms {
     view: mat4x4<f32>,
+    light_rect: vec4<f32>,
+    params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var atlas_sampler: sampler;
+
+@group(1) @binding(0) var light_map: texture_2d<f32>;
+@group(1) @binding(1) var light_sampler: sampler;
 
 struct InstanceIn {
     @location(0) center: vec2<f32>,
@@ -20,6 +25,8 @@ struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) @interpolate(flat) flags: u32,
+    @location(3) world: vec2<f32>,
 };
 
 @vertex
@@ -44,11 +51,21 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32, instance: InstanceIn) -> Ve
     out.position = uniforms.view * vec4<f32>(world, 0.0, 1.0);
     out.uv = uv;
     out.color = instance.color;
+    out.flags = instance.flags;
+    out.world = world;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let texel = textureSample(atlas, atlas_sampler, in.uv);
-    return vec4<f32>(texel.rgb * in.color.rgb, texel.a * in.color.a);
+    let span = max(uniforms.light_rect.zw - uniforms.light_rect.xy, vec2<f32>(1e-6, 1e-6));
+    let light_uv = vec2<f32>(
+        (in.world.x - uniforms.light_rect.x) / span.x,
+        1.0 - (in.world.y - uniforms.light_rect.y) / span.y,
+    );
+    let light = textureSample(light_map, light_sampler, light_uv);
+    let use_light = ((in.flags & 2u) != 0u) && (uniforms.params.x > 0.5);
+    let factor = select(vec3<f32>(1.0, 1.0, 1.0), light.rgb, use_light);
+    return vec4<f32>(texel.rgb * in.color.rgb * factor, texel.a * in.color.a);
 }

@@ -43,6 +43,10 @@ impl HeadlessRenderer {
         })
     }
 
+    pub fn set_lighting(&mut self, enabled: bool) {
+        self.renderer.set_lighting(enabled);
+    }
+
     pub fn render(
         &mut self,
         width: u32,
