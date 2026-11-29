@@ -1,0 +1,2 @@
+# Keep the package store inside the repository.
+storeDir: .pnpm-store

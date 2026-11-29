@@ -489,7 +489,7 @@ function layerKind(s: ExportSummary): string {
 
   <footer>
     <span>
-      AGPL-3.0-or-later ·
+      非官方工具 · AGPL-3.0-or-later ·
       <a href="https://github.com/Werewolf-Wu/cu-world-map" target="_blank" rel="noreferrer">
         源码与许可证
       </a>
