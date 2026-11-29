@@ -4,6 +4,7 @@
 //! reuse the same scene data. Compute shaders, if added, stay optional.
 
 pub mod camera;
+pub mod grading;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod headless;
 pub mod renderer;

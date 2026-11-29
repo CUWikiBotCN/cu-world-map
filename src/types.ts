@@ -96,6 +96,7 @@ export interface SceneStats {
   falloff_bytes: number
   lighting_available: boolean
   wallholes: number
+  grading_bytes: number
 }
 
 export interface ViewerStats {

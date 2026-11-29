@@ -92,6 +92,7 @@ pub struct Scene {
     pub block_sort: (i64, i64),
     pub liquid_sort: (i64, i64),
     pub lighting: Option<Lighting>,
+    pub grading: Option<crate::grading::Grading>,
     pub post: PostSettings,
     pub stats: SceneStats,
     pub warnings: Vec<String>,
@@ -146,6 +147,7 @@ pub struct SceneStats {
     pub falloff_bytes: u64,
     pub lighting_available: bool,
     pub wallholes: u64,
+    pub grading_bytes: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -715,6 +717,12 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         .map(|color| color.map_rgb(srgb_to_linear))
         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
 
+    let grading = crate::grading::Grading::from_post_processing(
+        world
+            .render
+            .as_ref()
+            .and_then(|render| render.post_processing.as_ref()),
+    );
     let post = world
         .render
         .as_ref()
@@ -755,6 +763,9 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             .map_or(0, |value| value.falloff_pixels.len() as u64),
         lighting_available: lighting.is_some(),
         wallholes: wallhole_count,
+        grading_bytes: grading
+            .as_ref()
+            .map_or(0, |grading| grading.pixels.len() as u64),
     };
 
     Ok(Scene {
@@ -775,6 +786,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         block_sort,
         liquid_sort,
         lighting,
+        grading,
         post,
         stats,
         warnings,

@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut center = None;
     let mut ppu = 8.0f32;
     let mut fullbright = false;
+    let mut post = true;
 
     while let Some(argument) = args.next() {
         match argument.to_str() {
@@ -31,6 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Some("--ppu") => ppu = parse_f32(args.next())?,
             Some("--fullbright") => fullbright = true,
+            Some("--no-post") => post = false,
             Some(other) => return Err(format!("unknown argument {other}").into()),
             None => return Err("arguments must be UTF-8".into()),
         }
@@ -54,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let mut renderer = HeadlessRenderer::new(&scene)?;
     renderer.set_lighting(!fullbright);
+    renderer.set_post_enabled(post);
     let started_render = Instant::now();
     let pixels = renderer.render(width, height, &camera)?;
     let rendered = started_render.elapsed();

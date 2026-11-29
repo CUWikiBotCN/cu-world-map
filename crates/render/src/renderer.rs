@@ -31,6 +31,12 @@ pub struct Renderer {
     post_sampler: wgpu::Sampler,
     post_steps: f32,
     post_brightness: f32,
+    grading_size: f32,
+    grading_exposure: f32,
+    post_enabled: bool,
+    grading_sampler: wgpu::Sampler,
+    grading_view: wgpu::TextureView,
+    _grading_texture: Option<wgpu::Texture>,
     scene_target: Option<SceneTarget>,
     bind_group: wgpu::BindGroup,
     blit_layout: wgpu::BindGroupLayout,
@@ -124,7 +130,8 @@ struct LightUniform {
 struct PostUniforms {
     steps: f32,
     brightness: f32,
-    _padding: [f32; 2],
+    exposure: f32,
+    lut_size: f32,
 }
 
 #[repr(C)]
@@ -543,6 +550,22 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let post_uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -683,6 +706,91 @@ impl Renderer {
             .as_ref()
             .map_or(0, |lighting| lighting.volumes.len() as u32);
 
+        let grading_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("grading sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let (grading_texture, grading_view, grading_size, grading_exposure) =
+            if let Some(grading) = &scene.grading {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("grading LUT"),
+                    size: wgpu::Extent3d {
+                        width: grading.size,
+                        height: grading.size,
+                        depth_or_array_layers: grading.size,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D3,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &grading.pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(grading.size * 4),
+                        rows_per_image: Some(grading.size),
+                    },
+                    wgpu::Extent3d {
+                        width: grading.size,
+                        height: grading.size,
+                        depth_or_array_layers: grading.size,
+                    },
+                );
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                (Some(texture), view, grading.size as f32, grading.exposure)
+            } else {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("white LUT"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D3,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &[255, 255, 255, 255],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4),
+                        rows_per_image: Some(1),
+                    },
+                    wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                (None, view, 0.0, 1.0)
+            };
+
         let chunks = scene
             .chunks
             .iter()
@@ -800,6 +908,12 @@ impl Renderer {
             post_sampler,
             post_steps: scene.post.posterize_steps,
             post_brightness: scene.post.brightness,
+            grading_size,
+            grading_exposure,
+            post_enabled: true,
+            grading_sampler,
+            grading_view,
+            _grading_texture: grading_texture,
             scene_target: None,
             bind_group,
             blit_layout,
@@ -856,6 +970,10 @@ impl Renderer {
 
     pub fn lighting_enabled(&self) -> bool {
         self.lighting_enabled
+    }
+
+    pub fn set_post_enabled(&mut self, enabled: bool) {
+        self.post_enabled = enabled;
     }
 
     pub fn draw(
@@ -978,9 +1096,18 @@ impl Renderer {
             &self.post_uniform,
             0,
             bytemuck::bytes_of(&PostUniforms {
-                steps: self.post_steps,
+                steps: if self.post_enabled {
+                    self.post_steps
+                } else {
+                    0.0
+                },
                 brightness: self.post_brightness,
-                _padding: [0.0, 0.0],
+                exposure: self.grading_exposure,
+                lut_size: if self.post_enabled {
+                    self.grading_size
+                } else {
+                    0.0
+                },
             }),
         );
         let post_attachment = Some(wgpu::RenderPassColorAttachment {
@@ -1048,6 +1175,14 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&self.post_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.grading_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.grading_sampler),
                 },
             ],
         });
