@@ -92,8 +92,15 @@ pub struct Scene {
     pub block_sort: (i64, i64),
     pub liquid_sort: (i64, i64),
     pub lighting: Option<Lighting>,
+    pub post: PostSettings,
     pub stats: SceneStats,
     pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct PostSettings {
+    pub posterize_steps: f32,
+    pub brightness: f32,
 }
 
 pub struct WallHoles {
@@ -708,6 +715,24 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         .map(|color| color.map_rgb(srgb_to_linear))
         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
 
+    let post = world
+        .render
+        .as_ref()
+        .and_then(|render| render.screen_passes.as_ref())
+        .and_then(|passes| passes.get("mainScreenPass"))
+        .and_then(|pass| pass.get("floats"))
+        .map(|floats| PostSettings {
+            posterize_steps: floats
+                .get("_PosterizeSteps")
+                .and_then(Value::as_f64)
+                .unwrap_or(124.0) as f32,
+            brightness: floats
+                .get("_Brightness")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32,
+        })
+        .unwrap_or_default();
+
     let stats = SceneStats {
         block_instances,
         liquid_instances,
@@ -750,6 +775,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         block_sort,
         liquid_sort,
         lighting,
+        post,
         stats,
         warnings,
     })

@@ -14,6 +14,7 @@ use crate::scene::{Instance, Lighting, PointLight, Scene};
 const CULL_MARGIN: f32 = 4.0;
 const LIGHT_PPU: f32 = 2.0;
 const MAX_LIGHT_MAP: u32 = 2048;
+const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 pub struct Renderer {
     device: wgpu::Device,
@@ -24,6 +25,13 @@ pub struct Renderer {
     light_pipeline: wgpu::RenderPipeline,
     volume_pipeline: wgpu::RenderPipeline,
     wallhole_pipeline: wgpu::RenderPipeline,
+    post_pipeline: wgpu::RenderPipeline,
+    post_layout: wgpu::BindGroupLayout,
+    post_uniform: wgpu::Buffer,
+    post_sampler: wgpu::Sampler,
+    post_steps: f32,
+    post_brightness: f32,
+    scene_target: Option<SceneTarget>,
     bind_group: wgpu::BindGroup,
     blit_layout: wgpu::BindGroupLayout,
     light_map_layout: wgpu::BindGroupLayout,
@@ -48,7 +56,6 @@ pub struct Renderer {
     background: wgpu::Color,
     liquid_above_blocks: bool,
     has_liquids: bool,
-    render_format: wgpu::TextureFormat,
     liquid_layer: Option<LiquidLayer>,
     lighting_available: bool,
     lighting_enabled: bool,
@@ -80,6 +87,14 @@ struct LiquidLayer {
     bind_group: wgpu::BindGroup,
 }
 
+struct SceneTarget {
+    width: u32,
+    height: u32,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+}
+
 struct LightMapGpu {
     width: u32,
     height: u32,
@@ -102,6 +117,14 @@ struct Uniforms {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LightUniform {
     view: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PostUniforms {
+    steps: f32,
+    brightness: f32,
+    _padding: [f32; 2],
 }
 
 #[repr(C)]
@@ -370,14 +393,14 @@ impl Renderer {
             device,
             &pipeline_layout,
             &shader,
-            target_format,
+            SCENE_FORMAT,
             wgpu::BlendState::ALPHA_BLENDING,
         );
         let liquid_pipeline = create_map_pipeline(
             device,
             &pipeline_layout,
             &shader,
-            target_format,
+            SCENE_FORMAT,
             wgpu::BlendState::REPLACE,
         );
 
@@ -428,7 +451,7 @@ impl Renderer {
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
+                    format: SCENE_FORMAT,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -447,14 +470,10 @@ impl Renderer {
                 bind_group_layouts: &[Some(&light_pass_layout)],
                 immediate_size: 0,
             });
-        let light_pipeline = create_light_pipeline(
-            device,
-            &light_pipeline_layout,
-            &light_shader,
-            wgpu::TextureFormat::Rgba16Float,
-        );
+        let light_pipeline =
+            create_light_pipeline(device, &light_pipeline_layout, &light_shader, SCENE_FORMAT);
         let volume_pipeline =
-            create_light_pipeline(device, &light_pipeline_layout, &light_shader, target_format);
+            create_light_pipeline(device, &light_pipeline_layout, &light_shader, SCENE_FORMAT);
 
         let wallhole_ground_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -492,8 +511,90 @@ impl Renderer {
             device,
             &wallhole_pipeline_layout,
             &wallhole_shader,
-            target_format,
+            SCENE_FORMAT,
         );
+
+        let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let post_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("post uniforms"),
+            size: std::mem::size_of::<PostUniforms>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let post_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("post sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("post shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("post.wgsl").into()),
+        });
+        let post_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post pipeline layout"),
+            bind_group_layouts: &[Some(&post_layout)],
+            immediate_size: 0,
+        });
+        let post_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("post pipeline"),
+            layout: Some(&post_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &post_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &post_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
 
         let light_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("light sampler"),
@@ -693,6 +794,13 @@ impl Renderer {
             light_pipeline,
             volume_pipeline,
             wallhole_pipeline,
+            post_pipeline,
+            post_layout,
+            post_uniform,
+            post_sampler,
+            post_steps: scene.post.posterize_steps,
+            post_brightness: scene.post.brightness,
+            scene_target: None,
             bind_group,
             blit_layout,
             light_map_layout,
@@ -722,7 +830,6 @@ impl Renderer {
             },
             liquid_above_blocks: scene.liquid_sort > scene.block_sort,
             has_liquids,
-            render_format: target_format,
             liquid_layer: None,
             lighting_available,
             lighting_enabled: lighting_available,
@@ -762,6 +869,7 @@ impl Renderer {
         if width == 0 || height == 0 {
             return;
         }
+        self.ensure_scene_target(width, height);
 
         let lighting = self.lighting_available && self.lighting_enabled;
         if self.has_liquids {
@@ -811,8 +919,13 @@ impl Renderer {
             self.draw_liquid_layer(encoder, &visible, light_group);
         }
 
+        let scene_view = &self
+            .scene_target
+            .as_ref()
+            .expect("scene target is created above")
+            .view;
         let attachment = Some(wgpu::RenderPassColorAttachment {
-            view,
+            view: scene_view,
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
@@ -859,6 +972,92 @@ impl Renderer {
         if lighting && self.volume_count > 0 {
             self.draw_volume_lights(&mut pass);
         }
+        drop(pass);
+
+        self.queue.write_buffer(
+            &self.post_uniform,
+            0,
+            bytemuck::bytes_of(&PostUniforms {
+                steps: self.post_steps,
+                brightness: self.post_brightness,
+                _padding: [0.0, 0.0],
+            }),
+        );
+        let post_attachment = Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        });
+        let mut post_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("post pass"),
+            color_attachments: &[post_attachment],
+            ..Default::default()
+        });
+        post_pass.set_pipeline(&self.post_pipeline);
+        post_pass.set_bind_group(
+            0,
+            &self
+                .scene_target
+                .as_ref()
+                .expect("scene target is created above")
+                .bind_group,
+            &[],
+        );
+        post_pass.draw(0..3, 0..1);
+    }
+
+    fn ensure_scene_target(&mut self, width: u32, height: u32) {
+        if self
+            .scene_target
+            .as_ref()
+            .is_some_and(|target| target.width == width && target.height == height)
+        {
+            return;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scene target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCENE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post bind group"),
+            layout: &self.post_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.post_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.post_sampler),
+                },
+            ],
+        });
+        self.scene_target = Some(SceneTarget {
+            width,
+            height,
+            _texture: texture,
+            view,
+            bind_group,
+        });
     }
 
     fn ensure_liquid_layer(&mut self, width: u32, height: u32) {
@@ -879,7 +1078,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: self.render_format,
+            format: SCENE_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
