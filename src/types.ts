@@ -91,6 +91,11 @@ export interface SceneStats {
   atlas_height: number
   atlas_bytes: number
   chunks: number
+  lights: number
+  volume_lights: number
+  falloff_bytes: number
+  lighting_available: boolean
+  wallholes: number
 }
 
 export interface ViewerStats {

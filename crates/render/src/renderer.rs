@@ -23,6 +23,7 @@ pub struct Renderer {
     blit_pipeline: wgpu::RenderPipeline,
     light_pipeline: wgpu::RenderPipeline,
     volume_pipeline: wgpu::RenderPipeline,
+    wallhole_pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     blit_layout: wgpu::BindGroupLayout,
     light_map_layout: wgpu::BindGroupLayout,
@@ -34,6 +35,12 @@ pub struct Renderer {
     _falloff: Option<wgpu::Texture>,
     chunks: Vec<ChunkGpu>,
     backdrop: wgpu::Buffer,
+    backgrounds: Option<wgpu::Buffer>,
+    background_count: u32,
+    wallhole_instances: Option<wgpu::Buffer>,
+    wallhole_count: u32,
+    wallhole_bind_group: Option<wgpu::BindGroup>,
+    _wallhole_ground: Option<wgpu::Texture>,
     below: Option<wgpu::Buffer>,
     below_count: u32,
     above: Option<wgpu::Buffer>,
@@ -135,6 +142,52 @@ impl LightInstance {
             angles: [light.inner_angle, light.outer_angle],
             falloff: light.falloff,
             _padding: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct WallHoleInstance {
+    center: [f32; 2],
+    axis_x: [f32; 2],
+    axis_y: [f32; 2],
+    uv: [f32; 4],
+    tint: [f32; 4],
+    top: [f32; 4],
+    ground: [f32; 4],
+    hole_center: [f32; 2],
+    _padding: [f32; 2],
+}
+
+impl WallHoleInstance {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32x2,
+            2 => Float32x2,
+            3 => Float32x4,
+            4 => Float32x4,
+            5 => Float32x4,
+            6 => Float32x4,
+            7 => Float32x2,
+        ],
+    };
+
+    fn new(hole: &crate::scene::WallHole) -> Self {
+        let instance = &hole.instance;
+        Self {
+            center: instance.center,
+            axis_x: instance.axis_x,
+            axis_y: instance.axis_y,
+            uv: instance.uv,
+            tint: hole.tint,
+            top: hole.top,
+            ground: hole.ground,
+            hole_center: hole.center,
+            _padding: [0.0, 0.0],
         }
     }
 }
@@ -403,6 +456,45 @@ impl Renderer {
         let volume_pipeline =
             create_light_pipeline(device, &light_pipeline_layout, &light_shader, target_format);
 
+        let wallhole_ground_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("wallhole ground layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let wallhole_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wallhole shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("wallhole.wgsl").into()),
+        });
+        let wallhole_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("wallhole pipeline layout"),
+                bind_group_layouts: &[Some(&bind_group_layout), Some(&wallhole_ground_layout)],
+                immediate_size: 0,
+            });
+        let wallhole_pipeline = create_wallhole_pipeline(
+            device,
+            &wallhole_pipeline_layout,
+            &wallhole_shader,
+            target_format,
+        );
+
         let light_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("light sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -519,6 +611,77 @@ impl Renderer {
             contents: bytemuck::bytes_of(&backdrop_instance),
             usage: wgpu::BufferUsages::VERTEX,
         });
+        let backgrounds = upload_instances(device, "background instances", &scene.backgrounds);
+        let wallhole_instances = scene.wallholes.as_ref().and_then(|wallholes| {
+            upload_wallhole_instances(device, "wallhole instances", &wallholes.holes)
+        });
+        let wallhole_count = scene
+            .wallholes
+            .as_ref()
+            .map_or(0, |wallholes| wallholes.holes.len() as u32);
+        let (wallhole_bind_group, wallhole_ground) = if let Some(wallholes) = &scene.wallholes {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("wallhole ground"),
+                size: wgpu::Extent3d {
+                    width: wallholes.ground_width.max(1),
+                    height: wallholes.ground_height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &wallholes.ground_pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(wallholes.ground_width.max(1) * 4),
+                    rows_per_image: Some(wallholes.ground_height.max(1)),
+                },
+                wgpu::Extent3d {
+                    width: wallholes.ground_width.max(1),
+                    height: wallholes.ground_height.max(1),
+                    depth_or_array_layers: 1,
+                },
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("wallhole ground sampler"),
+                mag_filter: wgpu::FilterMode::Nearest,
+                min_filter: wgpu::FilterMode::Nearest,
+                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                ..Default::default()
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wallhole ground bind group"),
+                layout: &wallhole_ground_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            });
+            (Some(bind_group), Some(texture))
+        } else {
+            (None, None)
+        };
         let has_liquids = scene.chunks.iter().any(|chunk| chunk.liquid_count > 0);
 
         Self {
@@ -529,6 +692,7 @@ impl Renderer {
             blit_pipeline,
             light_pipeline,
             volume_pipeline,
+            wallhole_pipeline,
             bind_group,
             blit_layout,
             light_map_layout,
@@ -540,6 +704,12 @@ impl Renderer {
             _falloff: falloff_texture,
             chunks,
             backdrop,
+            backgrounds,
+            background_count: scene.backgrounds.len() as u32,
+            wallhole_instances,
+            wallhole_count,
+            wallhole_bind_group,
+            _wallhole_ground: wallhole_ground,
             below,
             below_count: scene.below.len() as u32,
             above,
@@ -661,6 +831,22 @@ impl Renderer {
         pass.set_vertex_buffer(0, self.backdrop.slice(..));
         pass.draw(0..6, 0..1);
 
+        draw_buffer(&mut pass, self.backgrounds.as_ref(), self.background_count);
+        if self.wallhole_count > 0
+            && let (Some(bind_group), Some(instances)) = (
+                self.wallhole_bind_group.as_ref(),
+                self.wallhole_instances.as_ref(),
+            )
+        {
+            pass.set_pipeline(&self.wallhole_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, bind_group, &[]);
+            pass.set_vertex_buffer(0, instances.slice(..));
+            pass.draw(0..6, 0..self.wallhole_count);
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, light_group, &[]);
+        }
         draw_buffer(&mut pass, self.below.as_ref(), self.below_count);
         if !self.liquid_above_blocks {
             self.blit_liquids(&mut pass, light_group);
@@ -937,6 +1123,39 @@ fn create_map_pipeline(
     })
 }
 
+fn create_wallhole_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("wallhole pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(WallHoleInstance::LAYOUT)],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 fn create_light_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -1095,6 +1314,24 @@ fn upload_instances(
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytemuck::cast_slice(instances),
+            usage: wgpu::BufferUsages::VERTEX,
+        }),
+    )
+}
+
+fn upload_wallhole_instances(
+    device: &wgpu::Device,
+    label: &str,
+    holes: &[crate::scene::WallHole],
+) -> Option<wgpu::Buffer> {
+    if holes.is_empty() {
+        return None;
+    }
+    let instances: Vec<WallHoleInstance> = holes.iter().map(WallHoleInstance::new).collect();
+    Some(
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(&instances),
             usage: wgpu::BufferUsages::VERTEX,
         }),
     )

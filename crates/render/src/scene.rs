@@ -85,6 +85,8 @@ pub struct Scene {
     pub atlas_pixels: Vec<u8>,
     pub white_uv: [f32; 4],
     pub chunks: Vec<ChunkInstances>,
+    pub backgrounds: Vec<Instance>,
+    pub wallholes: Option<WallHoles>,
     pub below: Vec<Instance>,
     pub above: Vec<Instance>,
     pub block_sort: (i64, i64),
@@ -92,6 +94,21 @@ pub struct Scene {
     pub lighting: Option<Lighting>,
     pub stats: SceneStats,
     pub warnings: Vec<String>,
+}
+
+pub struct WallHoles {
+    pub ground_width: u32,
+    pub ground_height: u32,
+    pub ground_pixels: Vec<u8>,
+    pub holes: Vec<WallHole>,
+}
+
+pub struct WallHole {
+    pub instance: Instance,
+    pub tint: [f32; 4],
+    pub top: [f32; 4],
+    pub ground: [f32; 4],
+    pub center: [f32; 2],
 }
 
 pub struct ChunkInstances {
@@ -121,6 +138,7 @@ pub struct SceneStats {
     pub volume_lights: u64,
     pub falloff_bytes: u64,
     pub lighting_available: bool,
+    pub wallholes: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -397,6 +415,9 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         .collect();
     chunks.sort_by_key(|chunk| (chunk.cx, chunk.cy));
 
+    let mut backgrounds: Vec<SortedInstance> = Vec::new();
+    let mut wallhole_records: Vec<WallHoleRecord> = Vec::new();
+    let mut wallhole_ground: Option<String> = None;
     let mut below: Vec<SortedInstance> = Vec::new();
     let mut above: Vec<SortedInstance> = Vec::new();
     let mut tie = 0u64;
@@ -451,7 +472,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             &layer_values,
             (block_sort.0 - 1, 0),
         );
-        below.push(SortedInstance { key, tie, instance });
+        backgrounds.push(SortedInstance { key, tie, instance });
         tie += 1;
         background_instances += 1;
     }
@@ -563,7 +584,38 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
                 lit,
             );
             let key = sort_key(sorting.as_ref(), &layer_values, (0, 0));
-            let target = if key <= block_sort {
+            let material = component
+                .material
+                .as_ref()
+                .and_then(|key| materials.get(key));
+            if material
+                .and_then(|material| material.get("shader"))
+                .and_then(Value::as_str)
+                == Some("Shader Graphs/WallHole")
+            {
+                if wallhole_ground.is_none() {
+                    wallhole_ground = material_texture_key(material, "_Ground");
+                }
+                wallhole_records.push(WallHoleRecord {
+                    key,
+                    tie,
+                    hole: WallHole {
+                        instance,
+                        tint: color.unwrap_or([1.0, 1.0, 1.0, 1.0]),
+                        top: material_color(material, "_TopColor")
+                            .unwrap_or([0.35, 0.53, 0.65, 1.0]),
+                        ground: material_color(material, "_GroundColor")
+                            .unwrap_or([0.11, 0.1, 0.1, 1.0]),
+                        center: [object.position[0], object.position[1]],
+                    },
+                });
+                tie += 1;
+                continue;
+            }
+
+            let target = if is_background {
+                &mut backgrounds
+            } else if key <= block_sort {
                 &mut below
             } else {
                 &mut above
@@ -625,10 +677,29 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         }
     }
 
+    backgrounds.sort_by_key(|item| (item.key, item.tie));
+    wallhole_records.sort_by_key(|item| (item.key, item.tie));
     below.sort_by_key(|item| (item.key, item.tie));
     above.sort_by_key(|item| (item.key, item.tie));
+    let backgrounds: Vec<Instance> = backgrounds.into_iter().map(|item| item.instance).collect();
     let below: Vec<Instance> = below.into_iter().map(|item| item.instance).collect();
     let above: Vec<Instance> = above.into_iter().map(|item| item.instance).collect();
+    let wallhole_count = wallhole_records.len() as u64;
+    let wallholes = if wallhole_records.is_empty() {
+        None
+    } else {
+        let (ground_width, ground_height, ground_pixels) =
+            load_wallhole_ground(export, wallhole_ground.as_deref(), &mut warnings)?;
+        Some(WallHoles {
+            ground_width,
+            ground_height,
+            ground_pixels,
+            holes: wallhole_records
+                .into_iter()
+                .map(|record| record.hole)
+                .collect(),
+        })
+    };
 
     let background = world
         .environment
@@ -658,6 +729,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             .as_ref()
             .map_or(0, |value| value.falloff_pixels.len() as u64),
         lighting_available: lighting.is_some(),
+        wallholes: wallhole_count,
     };
 
     Ok(Scene {
@@ -671,6 +743,8 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         atlas_pixels: atlas.pixels,
         white_uv,
         chunks,
+        backgrounds,
+        wallholes,
         below,
         above,
         block_sort,
@@ -698,6 +772,12 @@ struct SortedInstance {
 struct ContainerInfo {
     derived: Derived,
     body_sorting: Option<Sorting>,
+}
+
+struct WallHoleRecord {
+    key: (i64, i64),
+    tie: u64,
+    hole: WallHole,
 }
 
 #[derive(Clone, Copy)]
@@ -1478,6 +1558,62 @@ fn try_pack(
     Some((entries, pixels))
 }
 
+fn material_property<'a>(material: Option<&'a Value>, name: &str) -> Option<&'a Value> {
+    material?.get("properties")?.get(name)?.get("value")
+}
+
+fn material_color(material: Option<&Value>, name: &str) -> Option<[f32; 4]> {
+    material_property(material, name).and_then(color_from_value)
+}
+
+fn material_texture_key(material: Option<&Value>, name: &str) -> Option<String> {
+    material_property(material, name)?
+        .get("key")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn load_wallhole_ground(
+    export: &Export,
+    key: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<(u32, u32, Vec<u8>), SceneError> {
+    let transparent = (1, 1, vec![0, 0, 0, 0]);
+    let Some(key) = key else {
+        return Ok(transparent);
+    };
+    let textures: BTreeMap<String, TextureInfo> = match read_json(export, "textures.json") {
+        Ok(textures) => textures,
+        Err(SceneError::Export(ExportError::MissingFile(_))) => {
+            warnings
+                .push("textures.json is missing; wallhole sky uses no ground texture".to_owned());
+            return Ok(transparent);
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(png) = textures.get(key).and_then(|info| info.png.as_ref()) else {
+        warnings.push(format!(
+            "wallhole ground texture {key} has no PNG; using a plain sky"
+        ));
+        return Ok(transparent);
+    };
+    let bytes = match export.read_file(png) {
+        Ok(bytes) => bytes,
+        Err(ExportError::MissingFile(_)) => {
+            warnings.push(format!("wallhole ground texture {png} is missing"));
+            return Ok(transparent);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .map_err(|source| SceneError::Image {
+            path: png.clone(),
+            source,
+        })?
+        .to_rgba8();
+    Ok((image.width(), image.height(), image.into_raw()))
+}
+
 fn is_material_lit(materials: &BTreeMap<String, Value>, key: Option<&str>) -> bool {
     let Some(material) = key.and_then(|key| materials.get(key)) else {
         return true;
@@ -1680,6 +1816,8 @@ mod tests {
         assert_eq!(scene.atlas_width, 512);
         assert!(scene.lighting.is_none());
         assert!(!scene.stats.lighting_available);
+        assert_eq!(scene.backgrounds.len(), 4);
+        assert!(scene.wallholes.is_none());
         assert!(!scene.below.is_empty());
         assert!(!scene.above.is_empty());
     }
