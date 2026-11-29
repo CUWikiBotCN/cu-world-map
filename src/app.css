@@ -1,0 +1,48 @@
+:root {
+  --bg: #0b1014;
+  --surface: #111a20;
+  --surface-2: #16232b;
+  --border: #24343d;
+  --text: #e6edf1;
+  --muted: #8fa3ad;
+  --accent: #59d6b0;
+  --accent-dim: #1d3d35;
+  --warning: #e2b35b;
+  --error: #ff7b72;
+  color-scheme: dark;
+  font-family: "Segoe UI", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+}
+
+body {
+  color: var(--text);
+  background:
+    radial-gradient(circle at 12% -10%, rgb(89 214 176 / 10%), transparent 32rem),
+    radial-gradient(circle at 92% 4%, rgb(78 137 190 / 12%), transparent 34rem), var(--bg);
+}
+
+a {
+  color: var(--accent);
+  text-underline-offset: 3px;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+::selection {
+  color: #07110d;
+  background: var(--accent);
+}

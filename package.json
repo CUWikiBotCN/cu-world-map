@@ -1,0 +1,32 @@
+{
+  "name": "cu-world-map",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-or-later",
+  "packageManager": "pnpm@12.23.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "wasm": "node scripts/build-wasm.mjs",
+    "dev": "node scripts/build-wasm.mjs && vite",
+    "build": "node scripts/build-wasm.mjs --release && vite build",
+    "preview": "vite preview",
+    "test": "node scripts/build-wasm.mjs && vitest run",
+    "check": "node scripts/build-wasm.mjs && svelte-check --tsgo --tsconfig ./tsconfig.json",
+    "lint": "biome check .",
+    "format": "biome format --write ."
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@sveltejs/vite-plugin-svelte": "7.3.2",
+    "@types/node": "26.6.11",
+    "@typescript/native": "npm:typescript@7.0.2",
+    "svelte": "5.59.2",
+    "svelte-check": "4.7.8",
+    "typescript": "6.0.3",
+    "vite": "8.4.0",
+    "vitest": "4.1.12"
+  }
+}

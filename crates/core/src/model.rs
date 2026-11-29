@@ -1,0 +1,142 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// `manifest.json`. Unknown fields are ignored so a newer exporter still opens.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Manifest {
+    pub format: String,
+    pub schema_version: u32,
+    #[serde(default)]
+    pub exporter: Exporter,
+    #[serde(default)]
+    pub game: GameInfo,
+    #[serde(default)]
+    pub plugins: Vec<Value>,
+    #[serde(default)]
+    pub config: Value,
+    #[serde(default)]
+    pub created_utc: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub stats: Value,
+    #[serde(default)]
+    pub placements_complete: Option<bool>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<ManifestFile>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Exporter {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct GameInfo {
+    #[serde(default)]
+    pub product: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub unity: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ManifestFile {
+    pub path: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub count: Option<u64>,
+}
+
+/// `world.json`, including the fields needed by the renderer later.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct World {
+    pub layer: Layer,
+    pub size: WorldSize,
+    #[serde(default)]
+    pub run: Value,
+    #[serde(default)]
+    pub modifiers: Value,
+    #[serde(default)]
+    pub environment: Value,
+    #[serde(default)]
+    pub time: Value,
+    #[serde(default)]
+    pub player: Option<Value>,
+    #[serde(default)]
+    pub chip: Option<Value>,
+    #[serde(default)]
+    pub camera: Option<CameraState>,
+    #[serde(default)]
+    pub sorting_layers: Vec<SortingLayer>,
+    #[serde(default)]
+    pub world_tilemap: Value,
+    #[serde(default)]
+    pub fluid_ids: Value,
+    #[serde(default)]
+    pub liquid_registry: Value,
+    #[serde(default)]
+    pub fields: Value,
+    #[serde(default)]
+    pub render: Option<RenderState>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Layer {
+    pub index: i32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(rename = "override", default)]
+    pub override_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WorldSize {
+    pub width: u32,
+    pub height: u32,
+    pub chunk_width: u32,
+    pub chunk_height: u32,
+    pub chunk_size: u32,
+    pub half_width: f32,
+    pub half_height: f32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CameraState {
+    #[serde(default)]
+    pub position: [f32; 3],
+    #[serde(default)]
+    pub orthographic_size: f32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SortingLayer {
+    pub id: i64,
+    pub name: String,
+    pub value: i64,
+}
+
+/// The `render` section of `world.json` (exporter 0.2.0 and later).
+/// Parts are null when the exporter could not read them.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RenderState {
+    #[serde(default)]
+    pub falloff_lookup: Option<String>,
+    #[serde(default)]
+    pub post_processing: Option<Value>,
+    #[serde(default)]
+    pub view: Option<Value>,
+    #[serde(default)]
+    pub screen_passes: Option<Value>,
+    #[serde(default)]
+    pub extra_sprites: Option<Value>,
+}

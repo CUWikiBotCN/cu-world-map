@@ -1,0 +1,26 @@
+# JavaScript
+node_modules/
+dist/
+.pnpm-store/
+
+# Rust
+target/
+
+# Generated wasm bindings and checks
+src/wasm/
+tests/wasm-node/
+.svelte-check/
+
+# Local references and tools (never committed)
+_ref/
+tools/
+.cache/
+
+# Browser automation artifacts
+.playwright-cli/
+phase1.png
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+*.log
