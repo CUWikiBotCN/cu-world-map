@@ -16,6 +16,12 @@ use serde_json::Value;
 const ATLAS_SIZES: [u32; 5] = [512, 1024, 2048, 4096, 8192];
 const ATLAS_PAD: u32 = 1;
 const WHITE_KEY: &str = "__white__";
+const SKIP_EFFECT_SHADERS: [&str; 4] = [
+    "Shader Graphs/ScreenSpaceDistortion",
+    "Shader Graphs/BlueHeartPulseShader",
+    "Shader Graphs/FogShader",
+    "Shader Graphs/RainShader",
+];
 const FALLBACK_BLOCK_SORT: (i64, i64) = (0, 1000);
 const OBJECT_CATEGORIES: [&str; 3] = ["world", "player", "scene"];
 
@@ -294,11 +300,13 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         .collect();
 
     let mut block_instances = 0u64;
+    let mut solid = vec![false; cells as usize];
     let mut cell = 0usize;
     for x in 0..width {
         for y in 0..height {
             let block = u16::from_le_bytes([blocks[cell * 2], blocks[cell * 2 + 1]]);
             let code = xforms[cell];
+            solid[cell] = block != 0;
             cell += 1;
             if block == 0 {
                 continue;
@@ -344,6 +352,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             message: format!("{} bytes, expected {cells}", fluid.len()),
         });
     }
+    let fluid = settle_fluid(fluid, &solid, width, height);
     let liquid_colors: Vec<[f32; 4]> = liquids
         .liquids
         .iter()
@@ -556,6 +565,17 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             else {
                 continue;
             };
+            let material = component
+                .material
+                .as_ref()
+                .and_then(|key| materials.get(key));
+            if material
+                .and_then(|material| material.get("shader"))
+                .and_then(Value::as_str)
+                .is_some_and(|shader| SKIP_EFFECT_SHADERS.contains(&shader))
+            {
+                continue;
+            }
             let mode = component.draw_mode.as_deref().unwrap_or("Simple");
             let mut fill = None;
             let mut color = component.color;
@@ -606,10 +626,6 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
                 lit,
             );
             let key = sort_key(sorting.as_ref(), &layer_values, (0, 0));
-            let material = component
-                .material
-                .as_ref()
-                .and_then(|key| materials.get(key));
             if material
                 .and_then(|material| material.get("shader"))
                 .and_then(Value::as_str)
@@ -1417,6 +1433,81 @@ struct ExtraXform {
     x: i32,
     y: i32,
     m: [f32; 16],
+}
+
+/// Port of `FluidManager.SimulationStep`, run until nothing falls for a while.
+/// The game only simulates near the camera, so the export can still hold fluid that
+/// would fall or drain as soon as the player approached it.
+fn settle_fluid(mut fluid: Vec<u8>, solid: &[bool], width: u32, height: u32) -> Vec<u8> {
+    let width = width as usize;
+    let height = height as usize;
+    if width < 4 || height < 4 {
+        return fluid;
+    }
+    let mut seed = 0x1234_5678u32;
+    let mut quiet = 0u32;
+    for _ in 0..600 {
+        let mut moved = 0u32;
+        let mut positions = Vec::new();
+        for x in 1..width - 2 {
+            for y in 1..height - 2 {
+                let index = x * height + y;
+                if fluid[index] != 0 {
+                    positions.push((x, y));
+                }
+            }
+        }
+        for (x, y) in positions {
+            let index = x * height + y;
+            let value = fluid[index];
+            if value == 0 {
+                continue;
+            }
+            let below_index = index - 1;
+            if fluid[below_index] == 0 && !solid[below_index] {
+                if y <= 2 {
+                    fluid[index] = 0;
+                } else {
+                    fluid[index] = 0;
+                    fluid[below_index] = value;
+                }
+                moved += 1;
+                continue;
+            }
+            let below = fluid[below_index];
+            if (value == 2 && below == 1) || (value == 1 && below == 2) {
+                fluid[below_index] = 2;
+                fluid[index] = 2;
+            }
+            let right_index = (x + 1) * height + y;
+            let left_index = (x - 1) * height + y;
+            let right = fluid[right_index] == 0 && !solid[right_index];
+            let left = fluid[left_index] == 0 && !solid[left_index];
+            let target = if right && left {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                Some(if seed >> 31 != 0 {
+                    right_index
+                } else {
+                    left_index
+                })
+            } else if right {
+                Some(right_index)
+            } else if left {
+                Some(left_index)
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                fluid[target] = value;
+                fluid[index] = 0;
+            }
+        }
+        quiet = if moved == 0 { quiet + 1 } else { 0 };
+        if quiet >= 20 {
+            break;
+        }
+    }
+    fluid
 }
 
 fn liquid_color(export: &Export, liquid: &Liquid, warnings: &mut Vec<String>) -> [f32; 4] {
