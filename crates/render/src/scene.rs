@@ -27,6 +27,7 @@ const OBJECT_CATEGORIES: [&str; 3] = ["world", "player", "scene"];
 
 pub const FLAG_TILED: u32 = 1;
 pub const FLAG_LIT: u32 = 2;
+pub const FLAG_LIQUID: u32 = 4;
 
 /// URP 2D lighting data needed for the light map and light volumes.
 pub struct Lighting {
@@ -101,6 +102,7 @@ pub struct Scene {
     pub grading: Option<crate::grading::Grading>,
     pub bloom: Option<crate::bloom::BloomSettings>,
     pub wwmr: Option<WwmrLight>,
+    pub liquid_textures: Option<LiquidTextures>,
     pub post: PostSettings,
     pub stats: SceneStats,
     pub warnings: Vec<String>,
@@ -110,6 +112,17 @@ pub struct Scene {
 pub struct PostSettings {
     pub posterize_steps: f32,
     pub brightness: f32,
+}
+
+pub struct LiquidTexture {
+    pub pixels: Vec<u8>,
+}
+
+pub struct LiquidTextures {
+    /// Seven 256x256 sRGB textures, one per liquid type.
+    pub layers: Vec<LiquidTexture>,
+    /// LIQUIDCIRCLE alpha mask, or white when the export lacks it.
+    pub mask: LiquidTexture,
 }
 
 pub struct WwmrLight {
@@ -358,6 +371,8 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         .iter()
         .map(|liquid| liquid_color(export, liquid, &mut warnings))
         .collect();
+    let liquid_textures =
+        build_liquid_textures(export, &liquids.liquids, &materials, &mut warnings)?;
     let liquid_lit: Vec<bool> = liquids
         .liquids
         .iter()
@@ -399,13 +414,15 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
                 (cell_size, 0.0)
             };
             let center = [x as f32 - half_w + 0.5, y as f32 - half_h + 0.5 + offset];
-            let instance = make_flat(
+            let mut instance = make_flat(
                 center,
                 [cell_size * 0.5, height * 0.5],
                 color,
                 white_uv,
                 liquid_lit.get(kind).copied().unwrap_or(true),
             );
+            instance.flags |= FLAG_LIQUID;
+            instance.tile_repeat = [kind as f32, if surface { 1.0 } else { 0.0 }];
             chunk_builders
                 .entry(((x / chunk_size) as i32, (y / chunk_size) as i32))
                 .or_insert_with(|| ChunkBuilder {
@@ -819,6 +836,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         grading,
         bloom,
         wwmr,
+        liquid_textures,
         post,
         stats,
         warnings,
@@ -1459,7 +1477,7 @@ fn settle_fluid(mut fluid: Vec<u8>, solid: &[bool], width: u32, height: u32) -> 
         }
         for (x, y) in positions {
             let index = x * height + y;
-            let value = fluid[index];
+            let mut value = fluid[index];
             if value == 0 {
                 continue;
             }
@@ -1478,6 +1496,7 @@ fn settle_fluid(mut fluid: Vec<u8>, solid: &[bool], width: u32, height: u32) -> 
             if (value == 2 && below == 1) || (value == 1 && below == 2) {
                 fluid[below_index] = 2;
                 fluid[index] = 2;
+                value = 2;
             }
             let right_index = (x + 1) * height + y;
             let left_index = (x - 1) * height + y;
@@ -1508,6 +1527,105 @@ fn settle_fluid(mut fluid: Vec<u8>, solid: &[bool], width: u32, height: u32) -> 
         }
     }
     fluid
+}
+
+const LIQUID_TEXTURE_NAMES: [&str; 7] = [
+    "WATERPLEASE",
+    "algaewater",
+    "oilplease",
+    "WATERPLEASE",
+    "WATERPLEASE",
+    "magmaTex",
+    "redsludge",
+];
+
+fn material_texture_by_name(material: Option<&Value>, name: &str) -> Option<String> {
+    for property in material?.get("properties")?.as_object()?.values() {
+        if property.get("type").and_then(Value::as_str) != Some("Texture") {
+            continue;
+        }
+        let value = property.get("value")?;
+        if value.get("name").and_then(Value::as_str) == Some(name) {
+            return value.get("key")?.as_str().map(str::to_owned);
+        }
+    }
+    None
+}
+
+fn load_liquid_image(export: &Export, png: &str, warnings: &mut Vec<String>) -> Option<Vec<u8>> {
+    let bytes = match export.read_file(png) {
+        Ok(bytes) => bytes,
+        Err(ExportError::MissingFile(_)) => {
+            warnings.push(format!("liquid texture {png} is missing"));
+            return None;
+        }
+        Err(error) => {
+            warnings.push(format!("liquid texture {png}: {error}"));
+            return None;
+        }
+    };
+    let image = match image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) {
+        Ok(image) => image.to_rgba8(),
+        Err(error) => {
+            warnings.push(format!("liquid texture {png}: {error}"));
+            return None;
+        }
+    };
+    Some(
+        image::imageops::resize(&image, 256, 256, image::imageops::FilterType::Triangle).into_raw(),
+    )
+}
+
+fn build_liquid_textures(
+    export: &Export,
+    liquids: &[Liquid],
+    materials: &BTreeMap<String, Value>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<LiquidTextures>, SceneError> {
+    let textures: BTreeMap<String, TextureInfo> = match read_json(export, "textures.json") {
+        Ok(textures) => textures,
+        Err(SceneError::Export(ExportError::MissingFile(_))) => BTreeMap::new(),
+        Err(error) => return Err(error),
+    };
+    if liquids.is_empty() {
+        return Ok(None);
+    }
+    let mut layers = Vec::with_capacity(7);
+    for (index, liquid) in liquids.iter().enumerate().take(7) {
+        let material = liquid.material.as_ref().and_then(|key| materials.get(key));
+        let wanted = LIQUID_TEXTURE_NAMES[index];
+        let key = material_texture_by_name(material, wanted);
+        let pixels = key
+            .as_deref()
+            .and_then(|key| textures.get(key))
+            .and_then(|info| info.png.as_deref())
+            .and_then(|png| load_liquid_image(export, png, warnings))
+            .or_else(|| {
+                let color = liquid_color(export, liquid, warnings);
+                let rgba = [
+                    (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ];
+                Some(image::RgbaImage::from_pixel(256, 256, image::Rgba(rgba)).into_raw())
+            })
+            .unwrap_or_else(|| vec![255; 256 * 256 * 4]);
+        layers.push(LiquidTexture { pixels });
+    }
+    let mask = liquids
+        .iter()
+        .filter_map(|liquid| liquid.material.as_ref())
+        .filter_map(|key| materials.get(key))
+        .find_map(|material| material_texture_by_name(Some(material), "LIQUIDCIRCLE"))
+        .and_then(|key| textures.get(&key))
+        .and_then(|info| info.png.as_deref())
+        .and_then(|png| load_liquid_image(export, png, warnings))
+        .unwrap_or_else(|| vec![255; 256 * 256 * 4]);
+    Ok(Some(LiquidTextures {
+        layers,
+        mask: LiquidTexture { pixels: mask },
+    }))
 }
 
 fn liquid_color(export: &Export, liquid: &Liquid, warnings: &mut Vec<String>) -> [f32; 4] {

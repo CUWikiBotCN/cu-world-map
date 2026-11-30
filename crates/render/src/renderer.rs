@@ -21,6 +21,9 @@ pub struct Renderer {
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     liquid_pipeline: wgpu::RenderPipeline,
+    liquid_shader_pipeline: Option<wgpu::RenderPipeline>,
+    liquid_texture_bind_group: Option<wgpu::BindGroup>,
+    _liquid_texture: Option<wgpu::Texture>,
     blit_pipeline: wgpu::RenderPipeline,
     light_pipeline: wgpu::RenderPipeline,
     volume_pipeline: wgpu::RenderPipeline,
@@ -497,6 +500,132 @@ impl Renderer {
                 },
             ],
         });
+        let liquid_texture_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("liquid textures layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let (liquid_shader_pipeline, liquid_texture_bind_group, liquid_texture) =
+            if let Some(liquids) = &scene.liquid_textures {
+                let liquid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("liquid shader"),
+                    source: wgpu::ShaderSource::Wgsl(include_str!("liquid.wgsl").into()),
+                });
+                let liquid_shader_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("liquid shader pipeline layout"),
+                        bind_group_layouts: &[
+                            Some(&bind_group_layout),
+                            Some(&light_map_layout),
+                            Some(&liquid_texture_layout),
+                        ],
+                        immediate_size: 0,
+                    });
+                let pipeline = create_map_pipeline(
+                    device,
+                    &liquid_shader_layout,
+                    &liquid_shader,
+                    SCENE_FORMAT,
+                    wgpu::BlendState::REPLACE,
+                );
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("liquid texture array"),
+                    size: wgpu::Extent3d {
+                        width: 256,
+                        height: 256,
+                        depth_or_array_layers: 8,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let white = vec![255u8; 256 * 256 * 4];
+                for layer in 0..8 {
+                    let pixels = liquids
+                        .layers
+                        .get(layer)
+                        .map_or(&white, |texture| &texture.pixels);
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: layer as u32,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        if layer == 7 {
+                            &liquids.mask.pixels
+                        } else {
+                            pixels
+                        },
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(256 * 4),
+                            rows_per_image: Some(256),
+                        },
+                        wgpu::Extent3d {
+                            width: 256,
+                            height: 256,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    ..Default::default()
+                });
+                let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("liquid texture sampler"),
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                    address_mode_u: wgpu::AddressMode::ClampToEdge,
+                    address_mode_v: wgpu::AddressMode::ClampToEdge,
+                    address_mode_w: wgpu::AddressMode::ClampToEdge,
+                    ..Default::default()
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("liquid textures bind group"),
+                    layout: &liquid_texture_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                    ],
+                });
+                (Some(pipeline), Some(bind_group), Some(texture))
+            } else {
+                (None, None, None)
+            };
+
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("liquid blit shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("blit.wgsl").into()),
@@ -1236,6 +1365,9 @@ impl Renderer {
             queue: queue.clone(),
             pipeline,
             liquid_pipeline,
+            liquid_shader_pipeline,
+            liquid_texture_bind_group,
+            _liquid_texture: liquid_texture,
             blit_pipeline,
             light_pipeline,
             volume_pipeline,
@@ -1380,7 +1512,7 @@ impl Renderer {
             bytemuck::bytes_of(&Uniforms {
                 view: view_matrix(camera),
                 light_rect,
-                params: [if lighting { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                params: [if lighting { 1.0 } else { 0.0 }, 80.0, 45.0, 0.0],
             }),
         );
         if lighting && self.volume_count > 0 {
@@ -2011,9 +2143,19 @@ impl Renderer {
             color_attachments: &[attachment],
             ..Default::default()
         });
-        pass.set_pipeline(&self.liquid_pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.set_bind_group(1, light_group, &[]);
+        if let (Some(pipeline), Some(textures)) = (
+            &self.liquid_shader_pipeline,
+            &self.liquid_texture_bind_group,
+        ) {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, light_group, &[]);
+            pass.set_bind_group(2, textures, &[]);
+        } else {
+            pass.set_pipeline(&self.liquid_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, light_group, &[]);
+        }
         draw_chunk_liquids(&mut pass, chunks);
     }
 
