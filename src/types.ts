@@ -107,5 +107,6 @@ export interface ViewerStats {
   chunk_total: number
   lighting_available: boolean
   lighting_enabled: boolean
+  wasm_memory_bytes: number
   scene: SceneStats
 }

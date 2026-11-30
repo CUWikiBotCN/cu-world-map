@@ -74,6 +74,7 @@ struct ViewerStats {
     chunk_total: u32,
     lighting_available: bool,
     lighting_enabled: bool,
+    wasm_memory_bytes: u64,
     scene: SceneStats,
 }
 
@@ -289,6 +290,7 @@ impl MapViewer {
             chunk_total: self.chunk_cols.saturating_mul(self.chunk_rows),
             lighting_available: self.renderer.lighting_available(),
             lighting_enabled: self.renderer.lighting_enabled(),
+            wasm_memory_bytes: core::arch::wasm32::memory_size(0) as u64 * 65_536,
             scene: self.scene.clone(),
         })
         .map_err(to_js)

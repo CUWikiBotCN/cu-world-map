@@ -77,6 +77,20 @@ public/        CNAME 等静态文件
 
 参考用的私有渲染器、真实导出包和截图只在本地 `_ref/`，已被 git 忽略，不进入仓库。
 
+## 本机测量
+
+Windows 11，Playwright 驱动的最新 Edge（Chromium），打开真实的 10.6 MB 第 0 层导出，画布 1080×490：
+
+| 项目                                 | 结果                   |
+| ------------------------------------ | ---------------------- |
+| 首屏（读文件到第一帧）               | 0.43 s                 |
+| wasm 线性内存                        | 84.4 MiB               |
+| JS 堆                                | 5.9 MB                 |
+| wasm 二进制                          | 1.41 MB（gzip 439 KB） |
+| 1 秒内连续 20 次滚轮缩放期间的动画帧 | 119 帧，无卡顿         |
+
+Chrome 本机未安装，未测。Firefox 的 WebGPU 被本机 blocklist 禁用，页面会显示“WebGPU 不可用”，无法进入地图。GPU 显存没有可靠的页面内计数，表中不含。
+
 ## 部署
 
 `public/CNAME` 指向 `map.hao-ming.top`，Pages 工作流在 `.github/workflows/pages.yml`。仓库和 Pages 尚未创建或开启；首次对外操作前会先征求确认。

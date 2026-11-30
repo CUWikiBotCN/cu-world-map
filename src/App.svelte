@@ -445,6 +445,7 @@ function layerKind(s: ExportSummary): string {
             <span>{stats.visible_chunks}/{stats.chunk_total} 区块</span>
             <span>{stats.pixels_per_unit.toFixed(2)} px/格</span>
             <span>{formatCount(stats.scene.block_instances)} 物块</span>
+            <span>wasm {formatBytes(stats.wasm_memory_bytes)}</span>
             {#if stats.lighting_available}
               <span>{stats.lighting_enabled ? '光照' : '全亮'}</span>
             {/if}
