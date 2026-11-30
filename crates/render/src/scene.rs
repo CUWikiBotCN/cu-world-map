@@ -194,6 +194,7 @@ pub struct TypeMeta {
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct ObjectMeta {
     pub id: u32,
+    pub raw_id: i64,
     pub parent: Option<u32>,
     pub inactive_by: bool,
     pub other_player: bool,
@@ -264,10 +265,15 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
     let materials: BTreeMap<String, Value> = read_json(export, "materials.json")?;
     let objects: Vec<ObjectRecord> = read_jsonl(export, "objects.jsonl")?;
     let tilemaps: Vec<TilemapRecord> = read_jsonl(export, "tilemaps.jsonl")?;
+    let object_index: HashMap<i64, u32> = objects
+        .iter()
+        .enumerate()
+        .map(|(index, object)| (object.id, (index + 1) as u32))
+        .collect();
     let active_objects = build_active_map(&objects);
     let (group_counts, type_counts) = collect_group_stats(&objects, groups, &active_objects);
-    let (types, object_types) = build_type_table(&objects, groups);
-    let object_meta = build_object_meta(&objects);
+    let (types, object_types) = build_type_table(&objects, groups, &object_index);
+    let object_meta = build_object_meta(&objects, &object_index);
     let observer_default_hidden = !immortal_snail(&world.run);
 
     let block_lit = is_material_lit(
@@ -284,6 +290,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         &objects,
         &active_objects,
         &object_types,
+        &object_index,
         &mut warnings,
     )?;
 
@@ -634,8 +641,11 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
             lit,
         );
         if let Some(object) = background.object {
-            instance.type_id = object_types.get(&object).copied().unwrap_or(0);
-            instance.object_id = object as u32;
+            instance.type_id = object_index
+                .get(&object)
+                .and_then(|index| object_types.get(index).copied())
+                .unwrap_or(0);
+            instance.object_id = object_index.get(&object).copied().unwrap_or(0);
         }
         let key = sort_key(
             background.sorting.as_ref(),
@@ -764,8 +774,11 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
                 geometry,
                 lit,
             );
-            instance.type_id = object_types.get(&object.id).copied().unwrap_or(0);
-            instance.object_id = object.id as u32;
+            instance.type_id = object_index
+                .get(&object.id)
+                .and_then(|index| object_types.get(index).copied())
+                .unwrap_or(0);
+            instance.object_id = object_index.get(&object.id).copied().unwrap_or(0);
             if !is_background {
                 instance.flags |= FLAG_OBJECT | category_flag(&object.category);
             }
@@ -948,8 +961,11 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
                         | category_flag(&object.category)
                         | if lit { FLAG_LIT } else { 0 },
                     tile_repeat: [1.0, 1.0],
-                    type_id: object_types.get(&object.id).copied().unwrap_or(0),
-                    object_id: object.id as u32,
+                    type_id: object_index
+                        .get(&object.id)
+                        .and_then(|index| object_types.get(index).copied())
+                        .unwrap_or(0),
+                    object_id: object_index.get(&object.id).copied().unwrap_or(0),
                 };
                 target.push(SortedInstance { key, tie, instance });
                 tie += 1;
@@ -1002,8 +1018,11 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
             let instance = make_instance(position, scaled, Some(color), geometry, lit);
             let mut instance = instance;
             if let Some(object) = record.object {
-                instance.type_id = object_types.get(&object).copied().unwrap_or(0);
-                instance.object_id = object as u32;
+                instance.type_id = object_index
+                    .get(&object)
+                    .and_then(|index| object_types.get(index).copied())
+                    .unwrap_or(0);
+                instance.object_id = object_index.get(&object).copied().unwrap_or(0);
             }
             target.push(SortedInstance { key, tie, instance });
             tie += 1;
@@ -1016,8 +1035,10 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
     below.sort_by_key(|item| (item.key, item.tie));
     above.sort_by_key(|item| (item.key, item.tie));
 
-    let records_by_id: HashMap<i64, &ObjectRecord> =
-        objects.iter().map(|object| (object.id, object)).collect();
+    let records_by_index: HashMap<u32, &ObjectRecord> = objects
+        .iter()
+        .filter_map(|object| object_index.get(&object.id).map(|index| (*index, object)))
+        .collect();
     let mut pick_objects: BTreeMap<u32, PickObject> = BTreeMap::new();
     for item in below.iter().chain(above.iter()) {
         let instance = &item.instance;
@@ -1025,9 +1046,16 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
             continue;
         }
         let object_id = instance.object_id;
-        let Some(record) = records_by_id.get(&(object_id as i64)) else {
+        let Some(record) = records_by_index.get(&object_id) else {
             continue;
         };
+        if matches!(
+            record.category.as_str(),
+            "terrain" | "scene" | "ui" | "camera" | "overlay" | "fx"
+        ) || normalize_type_name(&record.base_name) == "wallholes"
+        {
+            continue;
+        }
         let type_id = instance.type_id;
         let type_meta = types.get(type_id as usize);
         let bounds = [
@@ -1038,6 +1066,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         ];
         let entry = pick_objects.entry(object_id).or_insert_with(|| PickObject {
             id: object_id,
+            raw_id: record.id,
             name: if record.name.is_empty() {
                 record.base_name.clone()
             } else {
@@ -1959,7 +1988,8 @@ fn build_active_map(objects: &[ObjectRecord]) -> HashMap<i64, bool> {
 fn build_type_table(
     objects: &[ObjectRecord],
     groups: &GroupRegistry,
-) -> (Vec<TypeMeta>, HashMap<i64, u32>) {
+    object_index: &HashMap<i64, u32>,
+) -> (Vec<TypeMeta>, HashMap<u32, u32>) {
     let by_id: HashMap<i64, &ObjectRecord> =
         objects.iter().map(|object| (object.id, object)).collect();
     let mut cache: HashMap<i64, Option<String>> = HashMap::new();
@@ -1992,7 +2022,8 @@ fn build_type_table(
         .filter_map(|object| {
             let group = group_for(object.id, &by_id, groups, &mut cache)?;
             let key = format!("{group}/{}", normalize_type_name(&object.base_name));
-            ids.get(&key).map(|id| (object.id, *id))
+            let index = object_index.get(&object.id)?;
+            ids.get(&key).map(|id| (*index, *id))
         })
         .collect();
     (types, object_types)
@@ -2117,12 +2148,17 @@ fn immortal_snail(run: &Value) -> bool {
     }
 }
 
-fn build_object_meta(objects: &[ObjectRecord]) -> Vec<ObjectMeta> {
+fn build_object_meta(
+    objects: &[ObjectRecord],
+    object_index: &HashMap<i64, u32>,
+) -> Vec<ObjectMeta> {
     objects
         .iter()
         .filter_map(|object| {
-            let id = u32::try_from(object.id).ok()?;
-            let parent = object.parent.and_then(|parent| u32::try_from(parent).ok());
+            let id = *object_index.get(&object.id)?;
+            let parent = object
+                .parent
+                .and_then(|parent| object_index.get(&parent).copied());
             let observer = object
                 .components
                 .iter()
@@ -2130,6 +2166,7 @@ fn build_object_meta(objects: &[ObjectRecord]) -> Vec<ObjectMeta> {
                 || normalize_type_name(&object.base_name) == "observer";
             Some(ObjectMeta {
                 id,
+                raw_id: object.id,
                 parent,
                 inactive_by: object.inactive_by.is_some(),
                 other_player: object.player.is_some_and(|player| !player.local),
@@ -2876,7 +2913,8 @@ fn build_lighting(
     world: &World,
     objects: &[ObjectRecord],
     active: &HashMap<i64, bool>,
-    object_types: &HashMap<i64, u32>,
+    object_types: &HashMap<u32, u32>,
+    object_index: &HashMap<i64, u32>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Lighting>, SceneError> {
     let Some(render) = world.render.as_ref() else {
@@ -2983,8 +3021,11 @@ fn build_lighting(
                         inner_angle: component.inner_angle.unwrap_or(0.0) / 360.0,
                         outer_angle: component.outer_angle.unwrap_or(360.0) / 360.0,
                         falloff: component.falloff_intensity.unwrap_or(0.5),
-                        owner_id: object.id as u32,
-                        type_id: object_types.get(&object.id).copied().unwrap_or(0),
+                        owner_id: object_index.get(&object.id).copied().unwrap_or(0),
+                        type_id: object_index
+                            .get(&object.id)
+                            .and_then(|index| object_types.get(index).copied())
+                            .unwrap_or(0),
                     };
                     points.push(light);
                     if component.volume_enabled

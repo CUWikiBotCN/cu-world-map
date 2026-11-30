@@ -10,6 +10,7 @@ use serde::Serialize;
 #[derive(Clone, Debug, Default)]
 pub struct PickObject {
     pub id: u32,
+    pub raw_id: i64,
     pub name: String,
     pub base_name: String,
     pub group: String,
@@ -46,7 +47,7 @@ pub struct PickBlock {
 
 #[derive(Debug, Serialize)]
 pub struct PickObjectView {
-    pub id: u32,
+    pub id: i64,
     pub name: String,
     pub base_name: String,
     pub group: String,
@@ -156,7 +157,7 @@ impl PickIndex {
             .into_iter()
             .take(8)
             .map(|object| PickObjectView {
-                id: object.id,
+                id: object.raw_id,
                 name: object.name.clone(),
                 base_name: object.base_name.clone(),
                 group: object.group.clone(),
@@ -205,6 +206,7 @@ mod tests {
             },
             vec![PickObject {
                 id: 7,
+                raw_id: 7,
                 name: "Crate".to_owned(),
                 base_name: "crate".to_owned(),
                 group: "containers".to_owned(),
