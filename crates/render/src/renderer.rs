@@ -1670,14 +1670,6 @@ impl Renderer {
             draw_buffer(&mut pass, self.backgrounds.as_ref(), self.background_count);
         }
         draw_buffer(&mut pass, self.below.as_ref(), self.below_count);
-        if self.show_liquids && !self.liquid_above_blocks {
-            self.blit_liquids(&mut pass, light_group);
-        }
-        draw_chunk_blocks(&mut pass, &visible);
-        if self.show_liquids && self.liquid_above_blocks {
-            self.blit_liquids(&mut pass, light_group);
-        }
-        draw_buffer(&mut pass, self.above.as_ref(), self.above_count);
         if self.wallhole_count > 0
             && let (Some(bind_group), Some(instances)) = (
                 self.wallhole_bind_group.as_ref(),
@@ -1693,6 +1685,14 @@ impl Renderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_bind_group(1, light_group, &[]);
         }
+        if self.show_liquids && !self.liquid_above_blocks {
+            self.blit_liquids(&mut pass, light_group);
+        }
+        draw_chunk_blocks(&mut pass, &visible);
+        if self.show_liquids && self.liquid_above_blocks {
+            self.blit_liquids(&mut pass, light_group);
+        }
+        draw_buffer(&mut pass, self.above.as_ref(), self.above_count);
         if lighting && self.volume_count > 0 {
             self.draw_volume_lights(&mut pass);
         }
