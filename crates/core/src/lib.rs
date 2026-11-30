@@ -6,7 +6,9 @@
 
 mod archive;
 mod error;
+mod groups;
 mod model;
+mod settings;
 mod summary;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -14,7 +16,15 @@ use std::path::Path;
 
 pub use archive::ExportArchive;
 pub use error::ExportError;
+pub use groups::{
+    DEFAULT_GROUP_CONFIG, GROUP_CONFIG_VERSION, GroupConfig, GroupConfigError, GroupDef,
+    GroupRegistry, GroupRule, ObjectFacts, RuleWhen, normalize_type_name,
+};
 pub use model::*;
+pub use settings::{
+    BackgroundSettings, InactiveObjects, LightingMode, LiquidSettings, LiquidShading, Minification,
+    ObserverMode, PostSettings, ViewSettings, WallholeMode, WwmrMode,
+};
 pub use summary::{Counts, ExportSummary, FileSummary, RenderSummary};
 
 use serde::de::DeserializeOwned;

@@ -10,7 +10,29 @@ pub mod grading;
 pub mod headless;
 pub mod renderer;
 pub mod scene;
+pub mod visibility;
 
 pub use camera::ViewCamera;
 pub use renderer::Renderer;
 pub use scene::{Scene, SceneError, SceneStats, build_scene};
+
+#[cfg(test)]
+mod shader_tests {
+    #[test]
+    fn all_wgsl_shaders_parse() {
+        for (name, source) in [
+            ("blit.wgsl", include_str!("blit.wgsl")),
+            ("bloom_blur.wgsl", include_str!("bloom_blur.wgsl")),
+            ("bloom_prefilter.wgsl", include_str!("bloom_prefilter.wgsl")),
+            ("light.wgsl", include_str!("light.wgsl")),
+            ("liquid.wgsl", include_str!("liquid.wgsl")),
+            ("map.wgsl", include_str!("map.wgsl")),
+            ("post.wgsl", include_str!("post.wgsl")),
+            ("wallhole.wgsl", include_str!("wallhole.wgsl")),
+            ("wwmr.wgsl", include_str!("wwmr.wgsl")),
+        ] {
+            naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        }
+    }
+}

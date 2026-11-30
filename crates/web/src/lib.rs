@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cu_world_map_core::Export;
+use cu_world_map_core::{Export, GroupRegistry};
 use cu_world_map_render::scene::{SceneStats, build_scene};
 use cu_world_map_render::{Renderer, ViewCamera};
 use serde::Serialize;
@@ -17,6 +17,7 @@ pub fn start() {
 #[wasm_bindgen]
 pub struct CuExport {
     inner: Arc<Export>,
+    groups: GroupRegistry,
 }
 
 #[wasm_bindgen]
@@ -26,8 +27,16 @@ impl CuExport {
         Export::open_zip(bytes)
             .map(|inner| Self {
                 inner: Arc::new(inner),
+                groups: GroupRegistry::embedded(),
             })
             .map_err(to_js)
+    }
+
+    /// Replace the player-facing object grouping rules. Call before `createViewer`.
+    #[wasm_bindgen(js_name = "setGroupConfig")]
+    pub fn set_group_config(&mut self, json: &str) -> Result<(), JsValue> {
+        self.groups = GroupRegistry::parse(json).map_err(to_js)?;
+        Ok(())
     }
 
     #[wasm_bindgen(js_name = "summary")]
@@ -42,9 +51,15 @@ impl CuExport {
         width: u32,
         height: u32,
     ) -> Result<MapViewer, JsValue> {
-        MapViewer::create(self.inner.clone(), canvas, width.max(1), height.max(1))
-            .await
-            .map_err(to_js)
+        MapViewer::create(
+            self.inner.clone(),
+            self.groups.clone(),
+            canvas,
+            width.max(1),
+            height.max(1),
+        )
+        .await
+        .map_err(to_js)
     }
 }
 
@@ -63,6 +78,8 @@ pub struct MapViewer {
     chunk_size: u32,
     chunk_cols: u32,
     chunk_rows: u32,
+    _groups: GroupRegistry,
+    settings: cu_world_map_core::ViewSettings,
     scene: SceneStats,
 }
 
@@ -81,11 +98,12 @@ struct ViewerStats {
 impl MapViewer {
     async fn create(
         export: Arc<Export>,
+        groups: GroupRegistry,
         canvas: web_sys::HtmlCanvasElement,
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        let scene = build_scene(&export).map_err(|error| error.to_string())?;
+        let scene = build_scene(&export, &groups).map_err(|error| error.to_string())?;
         let stats = scene.stats.clone();
         let half_width = scene.half_width;
         let half_height = scene.half_height;
@@ -164,6 +182,8 @@ impl MapViewer {
             chunk_size,
             chunk_cols,
             chunk_rows,
+            _groups: groups,
+            settings: cu_world_map_core::ViewSettings::default(),
             scene: stats,
         })
     }
@@ -232,9 +252,19 @@ impl MapViewer {
         self.zoom_at(factor, x, y);
     }
 
-    #[wasm_bindgen(js_name = setLighting)]
+    #[wasm_bindgen(js_name = "setLighting")]
     pub fn set_lighting(&mut self, enabled: bool) {
         self.renderer.set_lighting(enabled);
+    }
+
+    /// Apply the single UI-owned settings object. Replaces the per-control setters.
+    pub fn apply(&mut self, settings: JsValue) -> Result<(), JsValue> {
+        let mut settings: cu_world_map_core::ViewSettings =
+            serde_wasm_bindgen::from_value(settings).map_err(to_js)?;
+        settings.normalize();
+        self.renderer.apply(&settings);
+        self.settings = settings;
+        Ok(())
     }
 
     #[wasm_bindgen(js_name = setFullbright)]

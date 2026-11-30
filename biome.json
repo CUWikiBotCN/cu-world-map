@@ -9,8 +9,10 @@
     "includes": [
       "**",
       "!src/wasm",
+      "!src/lib/generated",
       "!tests/wasm-node",
       "!dist",
+      "!docs",
       "!_ref",
       "!tools",
       "!.svelte-check"

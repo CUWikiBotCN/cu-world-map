@@ -16,6 +16,33 @@ const LIGHT_PPU: f32 = 2.0;
 const MAX_LIGHT_MAP: u32 = 2048;
 const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+/// Ordered draw layers. Adding an overlay means adding a variant and an entry,
+/// not editing every other layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapLayer {
+    Background,
+    ChunkBackgrounds,
+    Wallhole,
+    BelowObjects,
+    LiquidBelow,
+    Terrain,
+    LiquidAbove,
+    AboveObjects,
+    VolumeLights,
+}
+
+const DEFAULT_LAYERS: &[MapLayer] = &[
+    MapLayer::Background,
+    MapLayer::ChunkBackgrounds,
+    MapLayer::Wallhole,
+    MapLayer::BelowObjects,
+    MapLayer::LiquidBelow,
+    MapLayer::Terrain,
+    MapLayer::LiquidAbove,
+    MapLayer::AboveObjects,
+    MapLayer::VolumeLights,
+];
+
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -50,11 +77,18 @@ pub struct Renderer {
     _dummy_bloom_texture: wgpu::Texture,
     post_steps: f32,
     post_brightness: f32,
+    export_post_steps: f32,
+    export_post_brightness: f32,
     grading_size: f32,
     grading_exposure: f32,
     post_enabled: bool,
+    post_grading: bool,
+    post_bloom: bool,
+    post_posterize: bool,
+    post_bloom_scale: f32,
     ambient_base: wgpu::Color,
     show_backgrounds: bool,
+    show_terrain: bool,
     show_liquids: bool,
     category_mask: u32,
     grading_sampler: wgpu::Sampler,
@@ -70,6 +104,14 @@ pub struct Renderer {
     _atlas: wgpu::Texture,
     _sampler: wgpu::Sampler,
     _falloff: Option<wgpu::Texture>,
+    visibility_buffer: wgpu::Buffer,
+    visibility_bind_group: wgpu::BindGroup,
+    type_meta: Vec<crate::scene::TypeMeta>,
+    object_visibility_buffer: wgpu::Buffer,
+    object_visibility_bind_group: wgpu::BindGroup,
+    object_meta: Vec<crate::scene::ObjectMeta>,
+    observer_default_hidden: bool,
+    layers: Vec<MapLayer>,
     chunks: Vec<ChunkGpu>,
     backdrop: wgpu::Buffer,
     backgrounds: Option<wgpu::Buffer>,
@@ -96,6 +138,8 @@ pub struct Renderer {
     light_count: u32,
     volume_instances: Option<wgpu::Buffer>,
     volume_count: u32,
+    point_lights: Vec<crate::scene::PointLight>,
+    volume_lights: Vec<crate::scene::PointLight>,
     light_sampler: wgpu::Sampler,
     white_light_bind_group: wgpu::BindGroup,
     light_map: Option<LightMapGpu>,
@@ -407,6 +451,71 @@ impl Renderer {
             ],
         });
 
+        let visibility_words = scene.types.len().div_ceil(32).max(1);
+        let visibility_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("type visibility bits"),
+            size: (visibility_words * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let visibility_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("type visibility layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let visibility_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("type visibility bind group"),
+            layout: &visibility_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: visibility_buffer.as_entire_binding(),
+            }],
+        });
+
+        let max_object_id = scene
+            .objects
+            .iter()
+            .map(|object| object.id)
+            .max()
+            .unwrap_or(0);
+        let object_words = ((max_object_id as usize + 1).div_ceil(32)).max(1);
+        let object_visibility_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("object visibility bits"),
+            size: (object_words * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let object_visibility_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("object visibility layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let object_visibility_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("object visibility bind group"),
+            layout: &object_visibility_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: object_visibility_buffer.as_entire_binding(),
+            }],
+        });
+
         let light_map_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("light map layout"),
             entries: &[
@@ -460,7 +569,12 @@ impl Renderer {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("map pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout), Some(&light_map_layout)],
+            bind_group_layouts: &[
+                Some(&bind_group_layout),
+                Some(&light_map_layout),
+                Some(&visibility_layout),
+                Some(&object_visibility_layout),
+            ],
             immediate_size: 0,
         });
         let pipeline = create_map_pipeline(
@@ -1315,7 +1429,8 @@ impl Renderer {
             color: scene.background,
             flags: 0,
             tile_repeat: [1.0, 1.0],
-            _padding: 0.0,
+            type_id: 0,
+            object_id: 0,
         };
         let backdrop = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world backdrop"),
@@ -1447,8 +1562,13 @@ impl Renderer {
                 (None, None, None)
             };
         let has_liquids = scene.chunks.iter().any(|chunk| chunk.liquid_count > 0);
+        queue.write_buffer(
+            &visibility_buffer,
+            0,
+            bytemuck::cast_slice(&vec![u32::MAX; visibility_words]),
+        );
 
-        Self {
+        let mut renderer = Self {
             device: device.clone(),
             queue: queue.clone(),
             pipeline,
@@ -1482,11 +1602,18 @@ impl Renderer {
             _dummy_bloom_texture: dummy_bloom_texture,
             post_steps: scene.post.posterize_steps,
             post_brightness: scene.post.brightness,
+            export_post_steps: scene.post.posterize_steps,
+            export_post_brightness: scene.post.brightness,
             grading_size,
             grading_exposure,
             post_enabled: true,
+            post_grading: true,
+            post_bloom: true,
+            post_posterize: true,
+            post_bloom_scale: 1.0,
             ambient_base: ambient,
             show_backgrounds: true,
+            show_terrain: true,
             show_liquids: true,
             category_mask: 0b111,
             grading_sampler,
@@ -1502,6 +1629,14 @@ impl Renderer {
             _atlas: atlas,
             _sampler: sampler,
             _falloff: falloff_texture,
+            visibility_buffer,
+            visibility_bind_group,
+            type_meta: scene.types.clone(),
+            object_visibility_buffer,
+            object_visibility_bind_group,
+            object_meta: scene.objects.clone(),
+            observer_default_hidden: scene.observer_default_hidden,
+            layers: DEFAULT_LAYERS.to_vec(),
             chunks,
             backdrop,
             backgrounds,
@@ -1533,10 +1668,22 @@ impl Renderer {
             light_count,
             volume_instances,
             volume_count,
+            point_lights: scene
+                .lighting
+                .as_ref()
+                .map(|lighting| lighting.points.clone())
+                .unwrap_or_default(),
+            volume_lights: scene
+                .lighting
+                .as_ref()
+                .map(|lighting| lighting.volumes.clone())
+                .unwrap_or_default(),
             light_sampler,
             white_light_bind_group,
             light_map: None,
-        }
+        };
+        renderer.apply(&cu_world_map_core::ViewSettings::default());
+        renderer
     }
 
     pub fn set_lighting(&mut self, enabled: bool) {
@@ -1557,16 +1704,99 @@ impl Renderer {
 
     /// The game's `fullbright` command adds 0.7 to the global ambient light.
     pub fn set_fullbright(&mut self, enabled: bool) {
-        self.ambient = if enabled {
-            wgpu::Color {
-                r: (self.ambient_base.r + 0.7).min(1.0),
-                g: (self.ambient_base.g + 0.7).min(1.0),
-                b: (self.ambient_base.b + 0.7).min(1.0),
-                a: 1.0,
-            }
-        } else {
-            self.ambient_base
+        self.set_ambient_boost(if enabled { 0.7 } else { 0.0 });
+    }
+
+    /// Add a continuous amount of ambient light (0..=1). 0.7 is fullbright.
+    pub fn set_ambient_boost(&mut self, boost: f32) {
+        let boost = boost.clamp(0.0, 1.0);
+        self.ambient = wgpu::Color {
+            r: (self.ambient_base.r as f32 + boost).min(1.0) as f64,
+            g: (self.ambient_base.g as f32 + boost).min(1.0) as f64,
+            b: (self.ambient_base.b as f32 + boost).min(1.0) as f64,
+            a: 1.0,
         };
+    }
+
+    pub fn apply(&mut self, settings: &cu_world_map_core::ViewSettings) {
+        self.set_lighting(settings.lighting == cu_world_map_core::LightingMode::Game);
+        self.set_ambient_boost(settings.ambient_boost);
+        self.show_backgrounds = settings.background_walls;
+        self.show_terrain = settings.terrain;
+        self.show_liquids = settings.liquids.enabled;
+        self.post_enabled = settings.post.enabled;
+        self.post_grading = settings.post.color_grading;
+        self.post_bloom = settings.post.bloom;
+        self.post_posterize = settings.post.posterize;
+        self.post_bloom_scale = settings.post.bloom_intensity;
+        self.post_steps = settings
+            .post
+            .posterize_steps
+            .map(|steps| steps as f32)
+            .unwrap_or(self.export_post_steps);
+        self.post_brightness = settings
+            .post
+            .brightness
+            .unwrap_or(self.export_post_brightness);
+
+        let words = crate::visibility::type_bits(settings, &self.type_meta);
+        self.queue
+            .write_buffer(&self.visibility_buffer, 0, bytemuck::cast_slice(&words));
+
+        let object_words = crate::visibility::object_bits(
+            settings,
+            &self.object_meta,
+            self.observer_default_hidden,
+        );
+        self.queue.write_buffer(
+            &self.object_visibility_buffer,
+            0,
+            bytemuck::cast_slice(&object_words),
+        );
+
+        let visible_light = |light: &crate::scene::PointLight| {
+            settings.lights
+                && (light.type_id == 0 || bit_set(&words, light.type_id))
+                && (light.owner_id == 0 || bit_set(&object_words, light.owner_id))
+        };
+        let point_data: Vec<LightInstance> = self
+            .point_lights
+            .iter()
+            .filter(|light| visible_light(light))
+            .map(|light| {
+                let mut instance = LightInstance::new(light);
+                for channel in &mut instance.color[..3] {
+                    *channel *= settings.light_intensity;
+                }
+                instance
+            })
+            .collect();
+        let volume_data: Vec<LightInstance> = self
+            .volume_lights
+            .iter()
+            .filter(|light| visible_light(light))
+            .map(|light| {
+                let mut instance = LightInstance::new(light);
+                for channel in &mut instance.color[..3] {
+                    *channel *= settings.light_intensity;
+                }
+                instance
+            })
+            .collect();
+        self.light_count = point_data.len() as u32;
+        self.volume_count = volume_data.len() as u32;
+        if let Some(buffer) = &self.light_instances
+            && !point_data.is_empty()
+        {
+            self.queue
+                .write_buffer(buffer, 0, bytemuck::cast_slice(&point_data));
+        }
+        if let Some(buffer) = &self.volume_instances
+            && !volume_data.is_empty()
+        {
+            self.queue
+                .write_buffer(buffer, 0, bytemuck::cast_slice(&volume_data));
+        }
     }
 
     pub fn set_layers(
@@ -1580,6 +1810,77 @@ impl Renderer {
         self.show_backgrounds = backgrounds;
         self.show_liquids = liquids;
         self.category_mask = u32::from(world) | (u32::from(player) << 1) | (u32::from(scene) << 2);
+    }
+
+    fn bind_map(&self, pass: &mut wgpu::RenderPass<'_>, light_group: &wgpu::BindGroup) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, light_group, &[]);
+        pass.set_bind_group(2, &self.visibility_bind_group, &[]);
+        pass.set_bind_group(3, &self.object_visibility_bind_group, &[]);
+    }
+
+    fn draw_layer(
+        &self,
+        layer: MapLayer,
+        pass: &mut wgpu::RenderPass<'_>,
+        visible: &[&ChunkGpu],
+        light_group: &wgpu::BindGroup,
+        lighting: bool,
+    ) {
+        match layer {
+            MapLayer::Background => {
+                self.bind_map(pass, light_group);
+                pass.set_vertex_buffer(0, self.backdrop.slice(..));
+                pass.draw(0..6, 0..1);
+            }
+            MapLayer::ChunkBackgrounds => {
+                if self.show_backgrounds {
+                    draw_buffer(pass, self.backgrounds.as_ref(), self.background_count);
+                }
+            }
+            MapLayer::Wallhole => {
+                if self.wallhole_count > 0
+                    && let (Some(bind_group), Some(instances)) = (
+                        self.wallhole_bind_group.as_ref(),
+                        self.wallhole_instances.as_ref(),
+                    )
+                {
+                    pass.set_pipeline(&self.wallhole_pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_bind_group(1, bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..6, 0..self.wallhole_count);
+                    self.bind_map(pass, light_group);
+                }
+            }
+            MapLayer::BelowObjects => {
+                draw_buffer(pass, self.below.as_ref(), self.below_count);
+            }
+            MapLayer::LiquidBelow => {
+                if self.show_liquids && !self.liquid_above_blocks {
+                    self.blit_liquids(pass, light_group);
+                }
+            }
+            MapLayer::Terrain => {
+                if self.show_terrain {
+                    draw_chunk_blocks(pass, visible);
+                }
+            }
+            MapLayer::LiquidAbove => {
+                if self.show_liquids && self.liquid_above_blocks {
+                    self.blit_liquids(pass, light_group);
+                }
+            }
+            MapLayer::AboveObjects => {
+                draw_buffer(pass, self.above.as_ref(), self.above_count);
+            }
+            MapLayer::VolumeLights => {
+                if lighting && self.volume_count > 0 {
+                    self.draw_volume_lights(pass);
+                }
+            }
+        }
     }
 
     pub fn draw(
@@ -1668,41 +1969,8 @@ impl Renderer {
             color_attachments: &[attachment],
             ..Default::default()
         });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.set_bind_group(1, light_group, &[]);
-        pass.set_vertex_buffer(0, self.backdrop.slice(..));
-        pass.draw(0..6, 0..1);
-
-        if self.show_backgrounds {
-            draw_buffer(&mut pass, self.backgrounds.as_ref(), self.background_count);
-        }
-        draw_buffer(&mut pass, self.below.as_ref(), self.below_count);
-        if self.wallhole_count > 0
-            && let (Some(bind_group), Some(instances)) = (
-                self.wallhole_bind_group.as_ref(),
-                self.wallhole_instances.as_ref(),
-            )
-        {
-            pass.set_pipeline(&self.wallhole_pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_bind_group(1, bind_group, &[]);
-            pass.set_vertex_buffer(0, instances.slice(..));
-            pass.draw(0..6, 0..self.wallhole_count);
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_bind_group(1, light_group, &[]);
-        }
-        if self.show_liquids && !self.liquid_above_blocks {
-            self.blit_liquids(&mut pass, light_group);
-        }
-        draw_chunk_blocks(&mut pass, &visible);
-        if self.show_liquids && self.liquid_above_blocks {
-            self.blit_liquids(&mut pass, light_group);
-        }
-        draw_buffer(&mut pass, self.above.as_ref(), self.above_count);
-        if lighting && self.volume_count > 0 {
-            self.draw_volume_lights(&mut pass);
+        for layer in &self.layers {
+            self.draw_layer(*layer, &mut pass, &visible, light_group, lighting);
         }
         drop(pass);
 
@@ -1711,7 +1979,7 @@ impl Renderer {
             .as_ref()
             .expect("scene target is created above")
             .view;
-        if self.post_enabled {
+        if self.post_enabled && self.post_bloom {
             self.render_bloom(encoder, scene_view);
         }
 
@@ -1719,14 +1987,14 @@ impl Renderer {
             &self.post_uniform,
             0,
             bytemuck::bytes_of(&PostUniforms {
-                steps: if self.post_enabled {
+                steps: if self.post_enabled && self.post_posterize {
                     self.post_steps
                 } else {
                     0.0
                 },
                 brightness: self.post_brightness,
                 exposure: self.grading_exposure,
-                lut_size: if self.post_enabled {
+                lut_size: if self.post_enabled && self.post_grading {
                     self.grading_size
                 } else {
                     0.0
@@ -1736,13 +2004,14 @@ impl Renderer {
         // Single-scale approximation: the exported intensity is tuned for the
         // six-mip URP chain, so the one-scale bloom is scaled down to match.
         let (bloom_scale, bloom_enabled) = if self.post_enabled
+            && self.post_bloom
             && let Some(settings) = &self.bloom_settings
         {
             (
                 [
-                    settings.intensity * settings.tint[0] * 0.25,
-                    settings.intensity * settings.tint[1] * 0.25,
-                    settings.intensity * settings.tint[2] * 0.25,
+                    settings.intensity * settings.tint[0] * 0.25 * self.post_bloom_scale,
+                    settings.intensity * settings.tint[1] * 0.25 * self.post_bloom_scale,
+                    settings.intensity * settings.tint[2] * 0.25 * self.post_bloom_scale,
                 ],
                 1.0,
             )
@@ -2270,6 +2539,8 @@ impl Renderer {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_bind_group(1, light_group, &[]);
+        pass.set_bind_group(2, &self.visibility_bind_group, &[]);
+        pass.set_bind_group(3, &self.object_visibility_bind_group, &[]);
     }
 
     fn draw_volume_lights(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -2586,6 +2857,12 @@ fn upload_wallhole_instances(
     )
 }
 
+fn bit_set(words: &[u32], id: u32) -> bool {
+    words
+        .get((id >> 5) as usize)
+        .is_some_and(|word| word & (1 << (id & 31)) != 0)
+}
+
 fn upload_light_instances(
     device: &wgpu::Device,
     label: &str,
@@ -2599,7 +2876,7 @@ fn upload_light_instances(
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytemuck::cast_slice(&instances),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         }),
     )
 }

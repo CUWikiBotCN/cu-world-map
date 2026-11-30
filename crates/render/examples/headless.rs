@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use cu_world_map_core::Export;
+use cu_world_map_core::{Export, GroupRegistry};
 use cu_world_map_render::{ViewCamera, build_scene, headless::HeadlessRenderer};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Export::open_zip(&std::fs::read(&input)?)?
     };
     let opened = started.elapsed();
-    let scene = build_scene(&export)?;
+    let scene = build_scene(&export, &GroupRegistry::embedded())?;
     let built = started.elapsed();
     let width = width.unwrap_or(scene.width * 8);
     let height = height.unwrap_or(scene.height * 8);

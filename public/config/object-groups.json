@@ -1,0 +1,205 @@
+{
+  "version": 1,
+  "groups": [
+    { "id": "background", "order": 10 },
+    { "id": "players", "order": 20 },
+    { "id": "creatures", "order": 30 },
+    { "id": "items", "order": 40 },
+    { "id": "containers", "order": 50 },
+    { "id": "facilities", "order": 60 },
+    { "id": "dangers", "order": 70 },
+    { "id": "plants", "order": 80 },
+    { "id": "crystals", "order": 90 },
+    { "id": "corpses", "order": 100 },
+    { "id": "traders", "order": 110 },
+    { "id": "notes", "order": 120 },
+    { "id": "scenery", "order": 130 },
+    { "id": "other", "order": 140 }
+  ],
+  "rules": [
+    { "group": "players", "when": { "player": true } },
+    {
+      "group": "plants",
+      "when": {
+        "names": [
+          "sandvinehook",
+          "sandvinerope",
+          "mushroomrope",
+          "mushroomropeend",
+          "heatfern",
+          "spicevine",
+          "spicevineceiling",
+          "veinloop"
+        ]
+      }
+    },
+    { "group": "notes", "when": { "components": ["SurvivorNote", "EPdaScript"] } },
+    { "group": "traders", "when": { "components": ["TraderScript"] } },
+    { "group": "corpses", "when": { "components": ["CorpseScript"] } },
+    {
+      "group": "creatures",
+      "when": { "components": ["SpiderHandler", "SpiderHandlerTBE", "Body"] }
+    },
+    { "group": "creatures", "when": { "names": ["frigiant", "thornbackelder"] } },
+    { "group": "items", "when": { "components": ["Item"] } },
+    { "group": "containers", "when": { "components": ["Openable", "Container"] } },
+    { "group": "crystals", "when": { "components": ["CrystalBehaviour"] } },
+    {
+      "group": "crystals",
+      "when": {
+        "namePrefixes": [
+          "crystal",
+          "soothingcrystal",
+          "oxygencrystal",
+          "bloodcrystal",
+          "corecrystal",
+          "turbulentcrystal",
+          "digestioncrystal",
+          "emissivecrystal",
+          "reliefcrystal"
+        ]
+      }
+    },
+    {
+      "group": "facilities",
+      "when": {
+        "components": [
+          "Heater",
+          "DrillPod",
+          "LampScript",
+          "JumpPadScript",
+          "Climbable",
+          "GeyserScript",
+          "OilPipeScript",
+          "BatteryRecharger",
+          "ScrapEaterScript",
+          "BioTerminalScript",
+          "Talker",
+          "LifepodButton",
+          "LifepodController",
+          "LifepodShower",
+          "LifepodPump"
+        ]
+      }
+    },
+    {
+      "group": "facilities",
+      "when": {
+        "names": [
+          "geyser",
+          "lavageyser",
+          "reinforceddoor",
+          "shuttledoor",
+          "defibrack",
+          "highpowereddrillpod",
+          "highpowereddrillpodbroken",
+          "oilpipe",
+          "batteryrecharger",
+          "rechargingstation"
+        ]
+      }
+    },
+    { "group": "facilities", "when": { "namePrefixes": ["lifepod"] } },
+    {
+      "group": "dangers",
+      "when": {
+        "components": [
+          "SpikeStabberScript",
+          "GrabberPlant",
+          "BearTrap",
+          "FanTrap",
+          "MineScript",
+          "GunmineScript",
+          "TurretScript",
+          "CeilingTurret",
+          "SawbladeScript",
+          "PistonScript",
+          "BarbedFence",
+          "StalactiteDropper",
+          "CactusScript",
+          "BloodSuckerScript",
+          "PusSackScript",
+          "LaserDroneScript"
+        ]
+      }
+    },
+    {
+      "group": "dangers",
+      "when": {
+        "names": [
+          "mushroomdropper",
+          "mushroomdropperpayload",
+          "skullcrusher",
+          "sidestabber",
+          "sidestabberflip",
+          "spikestabber",
+          "spikestabberspike",
+          "coldpuff",
+          "soundcannon",
+          "sonargun",
+          "coil",
+          "spentfuel",
+          "wallblood",
+          "blockblood",
+          "landmine",
+          "gunmine",
+          "beartrap",
+          "fan",
+          "blade1",
+          "blade2",
+          "cactus",
+          "barbedwirefence",
+          "stalactite",
+          "icestalactite",
+          "piston",
+          "pistonleft",
+          "pistonright",
+          "sawblade",
+          "turret",
+          "ceilingturret",
+          "ceilingturretupper",
+          "ceilingturretlower",
+          "ceilingturretlights",
+          "laserdrone",
+          "head",
+          "armr",
+          "arml",
+          "laser",
+          "bright",
+          "bloodsuckerden",
+          "ligh"
+        ]
+      }
+    },
+    { "group": "plants", "when": { "components": ["LeadbushScript"] } },
+    {
+      "group": "plants",
+      "when": {
+        "names": [
+          "glowplant",
+          "wallflower",
+          "drybush",
+          "crimsonbush",
+          "stoneplant",
+          "brownshroom",
+          "mushlight",
+          "ceilingrye",
+          "mushroomtree",
+          "crimsontree",
+          "geotree",
+          "bananaplant",
+          "hydreed",
+          "sandrose",
+          "bouncecap",
+          "fungalibungali",
+          "glowshroom",
+          "mushroomplatform",
+          "pop"
+        ]
+      }
+    },
+    { "group": "background", "when": { "category": ["terrain"] } },
+    { "group": "other", "when": { "names": ["shuttlestarter", "dospawn"] } },
+    { "group": "scenery", "when": { "fallback": true } }
+  ]
+}

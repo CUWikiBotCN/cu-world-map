@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bytemuck::{Pod, Zeroable};
-use cu_world_map_core::{Export, ExportError, World};
+use cu_world_map_core::{
+    Export, ExportError, GroupRegistry, ObjectFacts, World, normalize_type_name,
+};
 use image::RgbaImage;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -52,6 +54,8 @@ pub struct PointLight {
     pub inner_angle: f32,
     pub outer_angle: f32,
     pub falloff: f32,
+    pub owner_id: u32,
+    pub type_id: u32,
 }
 
 #[repr(C)]
@@ -64,7 +68,10 @@ pub struct Instance {
     pub color: [f32; 4],
     pub flags: u32,
     pub tile_repeat: [f32; 2],
-    pub _padding: f32,
+    /// Index into the scene type table.
+    pub type_id: u32,
+    /// Source object id; 0 for terrain and liquid instances.
+    pub object_id: u32,
 }
 
 impl Instance {
@@ -79,6 +86,8 @@ impl Instance {
             4 => Float32x4,
             5 => Uint32,
             6 => Float32x2,
+            7 => Uint32,
+            8 => Uint32,
         ],
     };
 }
@@ -89,6 +98,9 @@ pub struct Scene {
     pub half_width: f32,
     pub half_height: f32,
     pub background: [f32; 4],
+    pub types: Vec<TypeMeta>,
+    pub objects: Vec<ObjectMeta>,
+    pub observer_default_hidden: bool,
     pub atlas_width: u32,
     pub atlas_height: u32,
     pub atlas_pixels: Vec<u8>,
@@ -166,11 +178,30 @@ pub struct ChunkInstances {
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct TypeMeta {
+    pub key: String,
+    pub group: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct ObjectMeta {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub inactive_by: bool,
+    pub other_player: bool,
+    pub observer: bool,
+    pub active_self: bool,
+    pub net_synced: bool,
+    pub player_index: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct SceneStats {
     pub block_instances: u64,
     pub liquid_instances: u64,
     pub background_instances: u64,
     pub object_instances: u64,
+    pub line_instances: u64,
     pub tilemap_instances: u64,
     pub atlas_sprites: u64,
     pub atlas_width: u32,
@@ -184,6 +215,8 @@ pub struct SceneStats {
     pub wallholes: u64,
     pub grading_bytes: u64,
     pub wwmr: bool,
+    pub group_counts: BTreeMap<String, u64>,
+    pub type_counts: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -212,7 +245,7 @@ pub enum SceneError {
     AtlasFull,
 }
 
-pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
+pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, SceneError> {
     let world = export.world();
     let mut warnings = Vec::new();
 
@@ -223,6 +256,11 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
     let materials: BTreeMap<String, Value> = read_json(export, "materials.json")?;
     let objects: Vec<ObjectRecord> = read_jsonl(export, "objects.jsonl")?;
     let tilemaps: Vec<TilemapRecord> = read_jsonl(export, "tilemaps.jsonl")?;
+    let active_objects = build_active_map(&objects);
+    let (group_counts, type_counts) = collect_group_stats(&objects, groups, &active_objects);
+    let (types, object_types) = build_type_table(&objects, groups);
+    let object_meta = build_object_meta(&objects);
+    let observer_default_hidden = !immortal_snail(&world.run);
 
     let block_lit = is_material_lit(
         &materials,
@@ -232,7 +270,14 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             .and_then(|renderer| renderer.get("material"))
             .and_then(Value::as_str),
     );
-    let lighting = build_lighting(export, world, &objects, &mut warnings)?;
+    let lighting = build_lighting(
+        export,
+        world,
+        &objects,
+        &active_objects,
+        &object_types,
+        &mut warnings,
+    )?;
 
     let layer_values: HashMap<i64, i64> = world
         .sorting_layers
@@ -468,7 +513,6 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         .collect();
     chunks.sort_by_key(|chunk| (chunk.cx, chunk.cy));
 
-    let hidden_objects = hidden_observer_ids(&objects, &world.run);
     let mut backgrounds: Vec<SortedInstance> = Vec::new();
     let mut wallhole_records: Vec<WallHoleRecord> = Vec::new();
     let mut wallhole_ground: Option<String> = None;
@@ -477,6 +521,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
     let mut tie = 0u64;
     let mut background_instances = 0u64;
     let mut object_instances = 0u64;
+    let mut line_instances = 0u64;
     let mut tilemap_instances = 0u64;
 
     let mut background_objects: HashMap<(i32, i32), i64> = HashMap::new();
@@ -514,13 +559,17 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         let mode = background.draw_mode.as_deref().unwrap_or("Simple");
         let geometry = sprite.geometry(mode, Some(size));
         let lit = is_material_lit(&materials, background.material.as_deref());
-        let instance = make_instance(
+        let mut instance = make_instance(
             position,
             [[1.0, 0.0], [0.0, 1.0]],
             background.color,
             geometry,
             lit,
         );
+        if let Some(object) = background.object {
+            instance.type_id = object_types.get(&object).copied().unwrap_or(0);
+            instance.object_id = object as u32;
+        }
         let key = sort_key(
             background.sorting.as_ref(),
             &layer_values,
@@ -555,7 +604,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         .collect();
 
     for object in &objects {
-        if !object.active_in_hierarchy || hidden_objects.contains(&object.id) {
+        if !active_objects.get(&object.id).copied().unwrap_or(false) {
             continue;
         }
         let is_background = object.category == "terrain" && object.base_name == "ChunkBack";
@@ -648,6 +697,8 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
                 geometry,
                 lit,
             );
+            instance.type_id = object_types.get(&object.id).copied().unwrap_or(0);
+            instance.object_id = object.id as u32;
             if !is_background {
                 instance.flags |= FLAG_OBJECT | category_flag(&object.category);
             }
@@ -689,6 +740,138 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             object_instances += 1;
             if is_background {
                 background_instances += 1;
+            }
+        }
+    }
+
+    for object in &objects {
+        if !active_objects.get(&object.id).copied().unwrap_or(false) {
+            continue;
+        }
+        if !OBJECT_CATEGORIES.contains(&object.category.as_str()) {
+            continue;
+        }
+        for component in &object.components {
+            if component.type_name != "UnityEngine.LineRenderer"
+                || component.enabled == Some(false)
+                || component.error.is_some()
+            {
+                continue;
+            }
+            let mut points: Vec<[f32; 2]> = component
+                .positions
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|point| [point[0], point[1]])
+                .collect();
+            if component.use_world_space == Some(false) {
+                let rotation = rotation_matrix(object.euler_z);
+                let sx = object.lossy_scale[0];
+                let sy = object.lossy_scale[1];
+                for point in &mut points {
+                    let local = *point;
+                    point[0] = object.position[0]
+                        + rotation[0][0] * local[0] * sx
+                        + rotation[0][1] * local[1] * sy;
+                    point[1] = object.position[1]
+                        + rotation[1][0] * local[0] * sx
+                        + rotation[1][1] * local[1] * sy;
+                }
+            }
+            if points.len() < 2 || points.iter().all(|point| *point == points[0]) {
+                warnings.push(format!("line {} is collapsed", object.id));
+                continue;
+            }
+            let lengths: Vec<f32> = points
+                .windows(2)
+                .map(|pair| {
+                    let dx = pair[1][0] - pair[0][0];
+                    let dy = pair[1][1] - pair[0][1];
+                    (dx * dx + dy * dy).sqrt()
+                })
+                .collect();
+            let total: f32 = lengths.iter().sum();
+            if total <= 0.0 {
+                warnings.push(format!("line {} has zero length", object.id));
+                continue;
+            }
+            if component.main_texture.is_some()
+                || component
+                    .texture_mode
+                    .as_deref()
+                    .is_some_and(|mode| mode != "Stretch")
+            {
+                warnings.push(format!(
+                    "line {} uses a texture mode that is drawn as a flat colour",
+                    object.id
+                ));
+            }
+            let w0 = component.start_width.unwrap_or(0.1).max(0.001);
+            let w1 = component.end_width.unwrap_or(w0).max(0.001);
+            let c0 = component
+                .start_color
+                .as_ref()
+                .and_then(line_color)
+                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let c1 = component
+                .end_color
+                .as_ref()
+                .and_then(line_color)
+                .unwrap_or(c0);
+            let lit = is_material_lit(&materials, component.material.as_deref());
+            let key = sort_key(component.sorting.as_ref(), &layer_values, (0, 0));
+            let target = if key <= block_sort {
+                &mut below
+            } else {
+                &mut above
+            };
+            let mut travelled = 0.0;
+            for (pair, segment) in points.windows(2).zip(&lengths) {
+                if *segment <= 0.0 {
+                    continue;
+                }
+                let t = (travelled + segment * 0.5) / total;
+                travelled += segment;
+                let width = w0 + (w1 - w0) * t;
+                let color = [
+                    c0[0] + (c1[0] - c0[0]) * t,
+                    c0[1] + (c1[1] - c0[1]) * t,
+                    c0[2] + (c1[2] - c0[2]) * t,
+                    c0[3] + (c1[3] - c0[3]) * t,
+                ];
+                let dx = pair[1][0] - pair[0][0];
+                let dy = pair[1][1] - pair[0][1];
+                let len = (dx * dx + dy * dy).sqrt();
+                if len <= 0.0 {
+                    continue;
+                }
+                let dir = [dx / len, dy / len];
+                let center = [
+                    (pair[0][0] + pair[1][0]) * 0.5,
+                    (pair[0][1] + pair[1][1]) * 0.5,
+                ];
+                let instance = Instance {
+                    center,
+                    axis_x: [dir[0] * len * 0.5, dir[1] * len * 0.5],
+                    axis_y: [-dir[1] * width * 0.5, dir[0] * width * 0.5],
+                    uv: white_uv,
+                    color: [
+                        srgb_to_linear(color[0]),
+                        srgb_to_linear(color[1]),
+                        srgb_to_linear(color[2]),
+                        color[3],
+                    ],
+                    flags: FLAG_OBJECT
+                        | category_flag(&object.category)
+                        | if lit { FLAG_LIT } else { 0 },
+                    tile_repeat: [1.0, 1.0],
+                    type_id: object_types.get(&object.id).copied().unwrap_or(0),
+                    object_id: object.id as u32,
+                };
+                target.push(SortedInstance { key, tie, instance });
+                tie += 1;
+                line_instances += 1;
             }
         }
     }
@@ -735,6 +918,11 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             let color = multiply_colors([base_color, cell.color, asset.color]);
             let geometry = sprite.geometry("Simple", None);
             let instance = make_instance(position, scaled, Some(color), geometry, lit);
+            let mut instance = instance;
+            if let Some(object) = record.object {
+                instance.type_id = object_types.get(&object).copied().unwrap_or(0);
+                instance.object_id = object as u32;
+            }
             target.push(SortedInstance { key, tie, instance });
             tie += 1;
             tilemap_instances += 1;
@@ -811,6 +999,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         liquid_instances,
         background_instances,
         object_instances,
+        line_instances,
         tilemap_instances,
         atlas_sprites: sprite_refs.len() as u64,
         atlas_width: atlas.width,
@@ -832,6 +1021,8 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
             .as_ref()
             .map_or(0, |grading| grading.pixels.len() as u64),
         wwmr: wwmr.is_some(),
+        group_counts,
+        type_counts,
     };
 
     Ok(Scene {
@@ -840,6 +1031,9 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         half_width: half_w,
         half_height: half_h,
         background,
+        types,
+        objects: object_meta,
+        observer_default_hidden,
         atlas_width: atlas.width,
         atlas_height: atlas.height,
         atlas_pixels: atlas.pixels,
@@ -1031,7 +1225,8 @@ fn make_instance(
         ],
         flags,
         tile_repeat: geometry.tile_repeat,
-        _padding: 0.0,
+        type_id: 0,
+        object_id: 0,
     }
 }
 
@@ -1055,7 +1250,8 @@ fn make_flat(
         ],
         flags: if lit { FLAG_LIT } else { 0 },
         tile_repeat: [1.0, 1.0],
-        _padding: 0.0,
+        type_id: 0,
+        object_id: 0,
     }
 }
 
@@ -1286,7 +1482,15 @@ struct ObjectRecord {
     #[serde(default)]
     category: String,
     #[serde(default)]
+    active_self: Option<bool>,
+    #[serde(default)]
     active_in_hierarchy: bool,
+    #[serde(default)]
+    player: Option<PlayerRef>,
+    #[serde(default)]
+    inactive_by: Option<String>,
+    #[serde(default)]
+    net_synced: bool,
     #[serde(default)]
     position: [f32; 3],
     #[serde(default)]
@@ -1295,6 +1499,14 @@ struct ObjectRecord {
     lossy_scale: [f32; 3],
     #[serde(default)]
     components: Vec<Component>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+struct PlayerRef {
+    #[serde(default)]
+    index: i64,
+    #[serde(default)]
+    local: bool,
 }
 
 fn one_scale() -> [f32; 3] {
@@ -1325,6 +1537,22 @@ struct Component {
     size: Option<[f32; 2]>,
     #[serde(default)]
     sorting: Option<Sorting>,
+    #[serde(default)]
+    use_world_space: Option<bool>,
+    #[serde(default)]
+    positions: Option<Vec<[f32; 3]>>,
+    #[serde(default)]
+    start_width: Option<f32>,
+    #[serde(default)]
+    end_width: Option<f32>,
+    #[serde(default)]
+    start_color: Option<Value>,
+    #[serde(default)]
+    end_color: Option<Value>,
+    #[serde(default)]
+    texture_mode: Option<String>,
+    #[serde(default)]
+    main_texture: Option<String>,
     #[serde(default)]
     light_type: Option<String>,
     #[serde(default)]
@@ -1359,6 +1587,8 @@ struct Derived {
 
 #[derive(Deserialize)]
 struct TilemapRecord {
+    #[serde(default)]
+    object: Option<i64>,
     #[serde(default)]
     position: [f32; 3],
     #[serde(default = "one_scale")]
@@ -1441,6 +1671,15 @@ fn multiply_colors(colors: [Option<[f32; 4]>; 3]) -> [f32; 4] {
         }
     }
     out
+}
+
+fn line_color(value: &Value) -> Option<[f32; 4]> {
+    if let Some(color) = color_from_value(value) {
+        return Some(color);
+    }
+    let object = value.as_object()?;
+    let get = |key: &str| object.get(key).and_then(Value::as_f64).map(|v| v as f32);
+    Some([get("r")?, get("g")?, get("b")?, get("a").unwrap_or(1.0)])
 }
 
 fn color_from_value(value: &Value) -> Option<[f32; 4]> {
@@ -1557,47 +1796,196 @@ fn category_flag(category: &str) -> u32 {
     category << FLAG_CATEGORY_SHIFT
 }
 
-fn hidden_observer_ids(objects: &[ObjectRecord], run: &Value) -> HashSet<i64> {
-    let immortal = match run.get("runSettings") {
-        Some(Value::Object(settings)) => settings.get("immortalsnail"),
-        Some(Value::Array(settings)) => settings.iter().find_map(|item| {
-            let pair = item.as_array()?;
-            (pair.first()?.as_str()? == "immortalsnail").then(|| pair.get(1))?
-        }),
-        _ => None,
-    };
-    if immortal.and_then(Value::as_bool) == Some(true) {
-        return HashSet::new();
+fn build_active_map(objects: &[ObjectRecord]) -> HashMap<i64, bool> {
+    let mut active = HashMap::new();
+    for object in objects {
+        let own = object.active_self.unwrap_or(object.active_in_hierarchy)
+            || object.inactive_by.is_some();
+        let parent = object
+            .parent
+            .and_then(|parent| active.get(&parent).copied())
+            .unwrap_or(true);
+        active.insert(object.id, own && parent);
     }
-    let roots: HashSet<i64> = objects
+    active
+}
+
+fn build_type_table(
+    objects: &[ObjectRecord],
+    groups: &GroupRegistry,
+) -> (Vec<TypeMeta>, HashMap<i64, u32>) {
+    let by_id: HashMap<i64, &ObjectRecord> =
+        objects.iter().map(|object| (object.id, object)).collect();
+    let mut cache: HashMap<i64, Option<String>> = HashMap::new();
+    let mut groups_by_key: BTreeMap<String, String> = BTreeMap::new();
+    for object in objects {
+        let Some(group) = group_for(object.id, &by_id, groups, &mut cache) else {
+            continue;
+        };
+        groups_by_key
+            .entry(normalize_type_name(&object.base_name))
+            .or_insert(group);
+    }
+
+    let mut types = vec![TypeMeta {
+        key: "__always__".to_owned(),
+        group: String::new(),
+    }];
+    let mut ids = HashMap::new();
+    for (index, (key, group)) in groups_by_key.into_iter().enumerate() {
+        let id = (index + 1) as u32;
+        ids.insert(key.clone(), id);
+        types.push(TypeMeta { key, group });
+    }
+    let object_types = objects
         .iter()
-        .filter(|object| {
-            object
-                .components
-                .iter()
-                .any(|component| component.type_name == "Observer")
+        .filter_map(|object| {
+            ids.get(&normalize_type_name(&object.base_name))
+                .map(|id| (object.id, *id))
         })
-        .map(|object| object.id)
         .collect();
-    if roots.is_empty() {
-        return roots;
-    }
+    (types, object_types)
+}
+
+fn collect_group_stats(
+    objects: &[ObjectRecord],
+    groups: &GroupRegistry,
+    active: &HashMap<i64, bool>,
+) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
+    const RENDERABLE: [&str; 4] = [
+        "UnityEngine.SpriteRenderer",
+        "UnityEngine.LineRenderer",
+        "UnityEngine.Rendering.Universal.Light2D",
+        "UnityEngine.Tilemaps.Tilemap",
+    ];
+
+    let by_id: HashMap<i64, &ObjectRecord> =
+        objects.iter().map(|object| (object.id, object)).collect();
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
     for object in objects {
         if let Some(parent) = object.parent {
             children.entry(parent).or_default().push(object.id);
         }
     }
-    let mut hidden = HashSet::new();
-    let mut stack: Vec<i64> = roots.iter().copied().collect();
-    while let Some(id) = stack.pop() {
-        if hidden.insert(id)
-            && let Some(ids) = children.get(&id)
-        {
-            stack.extend(ids);
-        }
+
+    let mut has_render: HashMap<i64, bool> = HashMap::new();
+    for object in objects.iter().rev() {
+        let own = active.get(&object.id).copied().unwrap_or(false)
+            && object
+                .components
+                .iter()
+                .any(|component| RENDERABLE.contains(&component.type_name.as_str()));
+        let child = children.get(&object.id).is_some_and(|ids| {
+            ids.iter()
+                .any(|id| has_render.get(id).copied().unwrap_or(false))
+        });
+        has_render.insert(object.id, own || child);
     }
-    hidden
+
+    let mut group_cache: HashMap<i64, Option<String>> = HashMap::new();
+    let mut group_counts = BTreeMap::new();
+    let mut type_counts = BTreeMap::new();
+    for object in objects {
+        if !active.get(&object.id).copied().unwrap_or(false)
+            || !has_render.get(&object.id).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(group) = group_for(object.id, &by_id, groups, &mut group_cache) else {
+            continue;
+        };
+        let parent_group = object
+            .parent
+            .and_then(|parent| group_for(parent, &by_id, groups, &mut group_cache));
+        if parent_group.as_deref() == Some(group.as_str()) {
+            continue;
+        }
+        *group_counts.entry(group).or_insert(0) += 1;
+        *type_counts
+            .entry(normalize_type_name(&object.base_name))
+            .or_insert(0) += 1;
+    }
+    (group_counts, type_counts)
+}
+
+fn group_for(
+    id: i64,
+    by_id: &HashMap<i64, &ObjectRecord>,
+    groups: &GroupRegistry,
+    cache: &mut HashMap<i64, Option<String>>,
+) -> Option<String> {
+    if let Some(value) = cache.get(&id) {
+        return value.clone();
+    }
+    let object = by_id.get(&id)?;
+    let value = if matches!(object.category.as_str(), "ui" | "camera" | "overlay" | "fx") {
+        None
+    } else if object.player.is_some() || object.category == "player" {
+        Some("players".to_owned())
+    } else {
+        let components: Vec<&str> = object
+            .components
+            .iter()
+            .map(|component| component.type_name.as_str())
+            .collect();
+        let facts = ObjectFacts {
+            player: object.player.is_some(),
+            category: &object.category,
+            base_name: &object.base_name,
+            components: &components,
+        };
+        if let Some(group) = groups.classify_explicit(&facts) {
+            Some(group.to_owned())
+        } else {
+            object
+                .parent
+                .and_then(|parent| group_for(parent, by_id, groups, cache))
+                .or_else(|| Some(groups.fallback_group().to_owned()))
+        }
+    };
+    cache.insert(id, value.clone());
+    value
+}
+
+fn immortal_snail(run: &Value) -> bool {
+    match run.get("runSettings") {
+        Some(Value::Object(settings)) => settings
+            .get("immortalsnail")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        Some(Value::Array(settings)) => settings.iter().any(|item| {
+            item.as_array().is_some_and(|pair| {
+                pair.first().and_then(Value::as_str) == Some("immortalsnail")
+                    && pair.get(1).and_then(Value::as_bool) == Some(true)
+            })
+        }),
+        _ => false,
+    }
+}
+
+fn build_object_meta(objects: &[ObjectRecord]) -> Vec<ObjectMeta> {
+    objects
+        .iter()
+        .filter_map(|object| {
+            let id = u32::try_from(object.id).ok()?;
+            let parent = object.parent.and_then(|parent| u32::try_from(parent).ok());
+            let observer = object
+                .components
+                .iter()
+                .any(|component| component.type_name == "Observer")
+                || normalize_type_name(&object.base_name) == "observer";
+            Some(ObjectMeta {
+                id,
+                parent,
+                inactive_by: object.inactive_by.is_some(),
+                other_player: object.player.is_some_and(|player| !player.local),
+                observer,
+                active_self: object.active_self.unwrap_or(object.active_in_hierarchy),
+                net_synced: object.net_synced,
+                player_index: object.player.map(|player| player.index),
+            })
+        })
+        .collect()
 }
 
 const LIQUID_TEXTURE_NAMES: [&str; 7] = [
@@ -2266,6 +2654,8 @@ fn build_lighting(
     export: &Export,
     world: &World,
     objects: &[ObjectRecord],
+    active: &HashMap<i64, bool>,
+    object_types: &HashMap<i64, u32>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Lighting>, SceneError> {
     let Some(render) = world.render.as_ref() else {
@@ -2326,7 +2716,7 @@ fn build_lighting(
     let mut points = Vec::new();
     let mut volumes = Vec::new();
     for object in objects {
-        if !object.active_in_hierarchy
+        if !active.get(&object.id).copied().unwrap_or(false)
             || !OBJECT_CATEGORIES.contains(&object.category.as_str())
             || object
                 .components
@@ -2372,6 +2762,8 @@ fn build_lighting(
                         inner_angle: component.inner_angle.unwrap_or(0.0) / 360.0,
                         outer_angle: component.outer_angle.unwrap_or(360.0) / 360.0,
                         falloff: component.falloff_intensity.unwrap_or(0.5),
+                        owner_id: object.id as u32,
+                        type_id: object_types.get(&object.id).copied().unwrap_or(0),
                     };
                     points.push(light);
                     if component.volume_enabled
@@ -2438,7 +2830,7 @@ mod tests {
     #[test]
     fn builds_the_synthetic_scene() {
         let export = Export::open_zip(SYNTHETIC).expect("fixture opens");
-        let scene = build_scene(&export).expect("scene builds");
+        let scene = build_scene(&export, &GroupRegistry::embedded()).expect("scene builds");
         assert_eq!(scene.width, 128);
         assert_eq!(scene.height, 128);
         assert_eq!(scene.stats.block_instances, 11_265);

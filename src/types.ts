@@ -85,6 +85,7 @@ export interface SceneStats {
   liquid_instances: number
   background_instances: number
   object_instances: number
+  line_instances: number
   tilemap_instances: number
   atlas_sprites: number
   atlas_width: number
@@ -98,6 +99,8 @@ export interface SceneStats {
   wallholes: number
   grading_bytes: number
   wwmr: boolean
+  group_counts: Record<string, number>
+  type_counts: Record<string, number>
 }
 
 export interface ViewerStats {

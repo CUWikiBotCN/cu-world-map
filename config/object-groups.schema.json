@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://map.hao-ming.top/config/object-groups.schema.json",
+  "title": "CU map object groups",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "groups", "rules"],
+  "properties": {
+    "version": { "const": 1 },
+    "groups": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "order"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "order": { "type": "integer" }
+        }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["group", "when"],
+        "properties": {
+          "group": { "type": "string", "minLength": 1 },
+          "when": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "player": { "type": "boolean" },
+              "category": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "components": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "names": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "namePrefixes": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "fallback": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

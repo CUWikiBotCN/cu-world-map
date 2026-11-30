@@ -11,6 +11,9 @@ struct Uniforms {
 @group(1) @binding(0) var light_map: texture_2d<f32>;
 @group(1) @binding(1) var light_sampler: sampler;
 
+@group(2) @binding(0) var<storage, read> visible_types: array<u32>;
+@group(3) @binding(0) var<storage, read> visible_objects: array<u32>;
+
 struct InstanceIn {
     @location(0) center: vec2<f32>,
     @location(1) axis_x: vec2<f32>,
@@ -19,6 +22,8 @@ struct InstanceIn {
     @location(4) color: vec4<f32>,
     @location(5) flags: u32,
     @location(6) tile_repeat: vec2<f32>,
+    @location(7) type_id: u32,
+    @location(8) object_id: u32,
 };
 
 struct VertexOut {
@@ -27,6 +32,8 @@ struct VertexOut {
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) flags: u32,
     @location(3) world: vec2<f32>,
+    @location(4) @interpolate(flat) type_id: u32,
+    @location(5) @interpolate(flat) object_id: u32,
 };
 
 @vertex
@@ -53,11 +60,23 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32, instance: InstanceIn) -> Ve
     out.color = instance.color;
     out.flags = instance.flags;
     out.world = world;
+    out.type_id = instance.type_id;
+    out.object_id = instance.object_id;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let visible_word = visible_types[in.type_id >> 5u];
+    if ((visible_word & (1u << (in.type_id & 31u))) == 0u) {
+        discard;
+    }
+    if (in.object_id != 0u) {
+        let object_word = visible_objects[in.object_id >> 5u];
+        if ((object_word & (1u << (in.object_id & 31u))) == 0u) {
+            discard;
+        }
+    }
     if ((in.flags & 8u) != 0u) {
         let category = (in.flags >> 4u) & 3u;
         let enabled = u32(uniforms.params.w);
