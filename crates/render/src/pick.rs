@@ -206,7 +206,7 @@ mod tests {
             },
             vec![PickObject {
                 id: 7,
-                raw_id: 7,
+                raw_id: -7,
                 name: "Crate".to_owned(),
                 base_name: "crate".to_owned(),
                 group: "containers".to_owned(),
@@ -224,7 +224,7 @@ mod tests {
         let result = index().pick(0.0, 0.0, &[0b11], &[0b1000_0000]);
         assert_eq!(result.block.as_ref().map(|block| block.block_id), Some(1));
         assert_eq!(result.objects.len(), 1);
-        assert_eq!(result.objects[0].id, 7);
+        assert_eq!(result.objects[0].id, -7);
     }
 
     #[test]
