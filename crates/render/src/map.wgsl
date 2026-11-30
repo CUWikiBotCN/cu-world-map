@@ -58,6 +58,13 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32, instance: InstanceIn) -> Ve
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    if ((in.flags & 8u) != 0u) {
+        let category = (in.flags >> 4u) & 3u;
+        let enabled = u32(uniforms.params.w);
+        if ((enabled & (1u << category)) == 0u) {
+            discard;
+        }
+    }
     let texel = textureSample(atlas, atlas_sampler, in.uv);
     let span = max(uniforms.light_rect.zw - uniforms.light_rect.xy, vec2<f32>(1e-6, 1e-6));
     let light_uv = vec2<f32>(

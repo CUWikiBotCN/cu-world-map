@@ -10,6 +10,8 @@ struct Uniforms {
 
 @group(1) @binding(0) var ground_texture: texture_2d<f32>;
 @group(1) @binding(1) var ground_sampler: sampler;
+@group(1) @binding(2) var sky_texture: texture_2d<f32>;
+@group(1) @binding(3) var sky_sampler: sampler;
 
 struct InstanceIn {
     @location(0) center: vec2<f32>,
@@ -92,34 +94,9 @@ fn to_linear(color: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let mask = textureSample(mask_texture, mask_sampler, in.uv);
-    if (mask.a <= 0.0) {
+    let sky = textureSample(sky_texture, sky_sampler, in.uv);
+    if (sky.a <= 0.0) {
         discard;
     }
-
-    // The WallHole graph assumes the game camera: 22.5 units half-height at 16:9.
-    let ux = 0.5 + (in.world.x - in.hole_center.x) / 80.0;
-    let uy = 0.5 - (in.world.y - in.hole_center.y) / 45.0;
-    let weight = pow(1.0 - clamp(uy, 0.0, 1.0), 2.0);
-    var color = in.ground.rgb + weight * (in.top.rgb - in.ground.rgb);
-
-    let nx = ux;
-    let ny = 1.0 - uy;
-    let noise = value_noise(nx, ny, 37.5) * 0.125
-        + value_noise(nx, ny, 18.75) * 0.25
-        + value_noise(nx, ny, 9.375) * 0.5;
-    let shaped_noise = (noise * 0.64 - 0.217638) * 1.25 + 0.217638;
-    color = color + vec3<f32>(shaped_noise) * weight;
-
-    let ground = textureSample(ground_texture, ground_sampler, vec2<f32>(ux, uy));
-    color = mix(color, ground.rgb, ground.a);
-
-    let px = (ux * 2.0 - 1.0) * 1.7777778 + 0.7;
-    let py = ((1.0 - uy) * 2.0 - 1.0) - 0.5;
-    let t = smoothstep(0.0, 1.0, clamp((length(vec2<f32>(px, py)) - 0.05) * 20.0, 0.0, 1.0));
-    color = mix(vec3<f32>(1.0, 1.0, 1.0), color, t);
-    color = clamp(color, vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
-
-    let rgb = to_linear(color * in.tint.rgb);
-    return vec4<f32>(rgb, mask.a * in.tint.a);
+    return vec4<f32>(sky.rgb * to_linear(in.tint.rgb), sky.a * in.tint.a);
 }

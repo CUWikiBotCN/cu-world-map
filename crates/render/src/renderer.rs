@@ -56,7 +56,7 @@ pub struct Renderer {
     shadow_lift: f32,
     show_backgrounds: bool,
     show_liquids: bool,
-    show_objects: bool,
+    category_mask: u32,
     grading_sampler: wgpu::Sampler,
     grading_view: wgpu::TextureView,
     _grading_texture: Option<wgpu::Texture>,
@@ -78,6 +78,7 @@ pub struct Renderer {
     wallhole_count: u32,
     wallhole_bind_group: Option<wgpu::BindGroup>,
     _wallhole_ground: Option<wgpu::Texture>,
+    _wallhole_sky: Option<wgpu::Texture>,
     below: Option<wgpu::Buffer>,
     below_count: u32,
     above: Option<wgpu::Buffer>,
@@ -726,6 +727,22 @@ impl Renderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
                 ],
             });
         let wallhole_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1315,69 +1332,122 @@ impl Renderer {
             .wallholes
             .as_ref()
             .map_or(0, |wallholes| wallholes.holes.len() as u32);
-        let (wallhole_bind_group, wallhole_ground) = if let Some(wallholes) = &scene.wallholes {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("wallhole ground"),
-                size: wgpu::Extent3d {
-                    width: wallholes.ground_width.max(1),
-                    height: wallholes.ground_height.max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &wallholes.ground_pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(wallholes.ground_width.max(1) * 4),
-                    rows_per_image: Some(wallholes.ground_height.max(1)),
-                },
-                wgpu::Extent3d {
-                    width: wallholes.ground_width.max(1),
-                    height: wallholes.ground_height.max(1),
-                    depth_or_array_layers: 1,
-                },
-            );
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("wallhole ground sampler"),
-                mag_filter: wgpu::FilterMode::Nearest,
-                min_filter: wgpu::FilterMode::Nearest,
-                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                ..Default::default()
-            });
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("wallhole ground bind group"),
-                layout: &wallhole_ground_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
+        let (wallhole_bind_group, wallhole_ground, wallhole_sky) =
+            if let Some(wallholes) = &scene.wallholes {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("wallhole ground"),
+                    size: wgpu::Extent3d {
+                        width: wallholes.ground_width.max(1),
+                        height: wallholes.ground_height.max(1),
+                        depth_or_array_layers: 1,
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
                     },
-                ],
-            });
-            (Some(bind_group), Some(texture))
-        } else {
-            (None, None)
-        };
+                    &wallholes.ground_pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(wallholes.ground_width.max(1) * 4),
+                        rows_per_image: Some(wallholes.ground_height.max(1)),
+                    },
+                    wgpu::Extent3d {
+                        width: wallholes.ground_width.max(1),
+                        height: wallholes.ground_height.max(1),
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("wallhole ground sampler"),
+                    mag_filter: wgpu::FilterMode::Nearest,
+                    min_filter: wgpu::FilterMode::Nearest,
+                    mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                    address_mode_u: wgpu::AddressMode::ClampToEdge,
+                    address_mode_v: wgpu::AddressMode::ClampToEdge,
+                    address_mode_w: wgpu::AddressMode::ClampToEdge,
+                    ..Default::default()
+                });
+                let sky_texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("wallhole sky"),
+                    size: wgpu::Extent3d {
+                        width: wallholes.sky_width.max(1),
+                        height: wallholes.sky_height.max(1),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &sky_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &wallholes.sky_pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(wallholes.sky_width.max(1) * 4),
+                        rows_per_image: Some(wallholes.sky_height.max(1)),
+                    },
+                    wgpu::Extent3d {
+                        width: wallholes.sky_width.max(1),
+                        height: wallholes.sky_height.max(1),
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let sky_view = sky_texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let sky_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("wallhole sky sampler"),
+                    mag_filter: wgpu::FilterMode::Nearest,
+                    min_filter: wgpu::FilterMode::Nearest,
+                    mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                    address_mode_u: wgpu::AddressMode::ClampToEdge,
+                    address_mode_v: wgpu::AddressMode::ClampToEdge,
+                    address_mode_w: wgpu::AddressMode::ClampToEdge,
+                    ..Default::default()
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("wallhole ground bind group"),
+                    layout: &wallhole_ground_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&sky_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&sky_sampler),
+                        },
+                    ],
+                });
+                (Some(bind_group), Some(texture), Some(sky_texture))
+            } else {
+                (None, None, None)
+            };
         let has_liquids = scene.chunks.iter().any(|chunk| chunk.liquid_count > 0);
 
         Self {
@@ -1420,7 +1490,7 @@ impl Renderer {
             shadow_lift: 0.0,
             show_backgrounds: true,
             show_liquids: true,
-            show_objects: true,
+            category_mask: 0b111,
             grading_sampler,
             grading_view,
             _grading_texture: grading_texture,
@@ -1442,6 +1512,7 @@ impl Renderer {
             wallhole_count,
             wallhole_bind_group,
             _wallhole_ground: wallhole_ground,
+            _wallhole_sky: wallhole_sky,
             below,
             below_count: scene.below.len() as u32,
             above,
@@ -1490,10 +1561,17 @@ impl Renderer {
         self.shadow_lift = if enabled { 0.6 } else { 0.0 };
     }
 
-    pub fn set_layers(&mut self, backgrounds: bool, liquids: bool, objects: bool) {
+    pub fn set_layers(
+        &mut self,
+        backgrounds: bool,
+        liquids: bool,
+        world: bool,
+        player: bool,
+        scene: bool,
+    ) {
         self.show_backgrounds = backgrounds;
         self.show_liquids = liquids;
-        self.show_objects = objects;
+        self.category_mask = u32::from(world) | (u32::from(player) << 1) | (u32::from(scene) << 2);
     }
 
     pub fn draw(
@@ -1532,7 +1610,12 @@ impl Renderer {
             bytemuck::bytes_of(&Uniforms {
                 view: view_matrix(camera),
                 light_rect,
-                params: [if lighting { 1.0 } else { 0.0 }, 80.0, 45.0, 0.0],
+                params: [
+                    if lighting { 1.0 } else { 0.0 },
+                    80.0,
+                    45.0,
+                    self.category_mask as f32,
+                ],
             }),
         );
         if lighting && self.volume_count > 0 {
@@ -1586,6 +1669,15 @@ impl Renderer {
         if self.show_backgrounds {
             draw_buffer(&mut pass, self.backgrounds.as_ref(), self.background_count);
         }
+        draw_buffer(&mut pass, self.below.as_ref(), self.below_count);
+        if self.show_liquids && !self.liquid_above_blocks {
+            self.blit_liquids(&mut pass, light_group);
+        }
+        draw_chunk_blocks(&mut pass, &visible);
+        if self.show_liquids && self.liquid_above_blocks {
+            self.blit_liquids(&mut pass, light_group);
+        }
+        draw_buffer(&mut pass, self.above.as_ref(), self.above_count);
         if self.wallhole_count > 0
             && let (Some(bind_group), Some(instances)) = (
                 self.wallhole_bind_group.as_ref(),
@@ -1600,19 +1692,6 @@ impl Renderer {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_bind_group(1, light_group, &[]);
-        }
-        if self.show_objects {
-            draw_buffer(&mut pass, self.below.as_ref(), self.below_count);
-        }
-        if self.show_liquids && !self.liquid_above_blocks {
-            self.blit_liquids(&mut pass, light_group);
-        }
-        draw_chunk_blocks(&mut pass, &visible);
-        if self.show_liquids && self.liquid_above_blocks {
-            self.blit_liquids(&mut pass, light_group);
-        }
-        if self.show_objects {
-            draw_buffer(&mut pass, self.above.as_ref(), self.above_count);
         }
         if lighting && self.volume_count > 0 {
             self.draw_volume_lights(&mut pass);

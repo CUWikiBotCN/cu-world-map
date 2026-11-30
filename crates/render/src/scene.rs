@@ -4,7 +4,7 @@
 //! layer centre), y up. Instances carry world-space axes so the vertex shader
 //! only has to evaluate `center + axis_x * x + axis_y * y`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bytemuck::{Pod, Zeroable};
 use cu_world_map_core::{Export, ExportError, World};
@@ -28,6 +28,8 @@ const OBJECT_CATEGORIES: [&str; 3] = ["world", "player", "scene"];
 pub const FLAG_TILED: u32 = 1;
 pub const FLAG_LIT: u32 = 2;
 pub const FLAG_LIQUID: u32 = 4;
+pub const FLAG_OBJECT: u32 = 8;
+pub const FLAG_CATEGORY_SHIFT: u32 = 4;
 
 /// URP 2D lighting data needed for the light map and light volumes.
 pub struct Lighting {
@@ -138,6 +140,9 @@ pub struct WallHoles {
     pub ground_width: u32,
     pub ground_height: u32,
     pub ground_pixels: Vec<u8>,
+    pub sky_width: u32,
+    pub sky_height: u32,
+    pub sky_pixels: Vec<u8>,
     pub holes: Vec<WallHole>,
 }
 
@@ -463,6 +468,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         .collect();
     chunks.sort_by_key(|chunk| (chunk.cx, chunk.cy));
 
+    let hidden_objects = hidden_observer_ids(&objects, &world.run);
     let mut backgrounds: Vec<SortedInstance> = Vec::new();
     let mut wallhole_records: Vec<WallHoleRecord> = Vec::new();
     let mut wallhole_ground: Option<String> = None;
@@ -549,7 +555,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         .collect();
 
     for object in &objects {
-        if !object.active_in_hierarchy {
+        if !object.active_in_hierarchy || hidden_objects.contains(&object.id) {
             continue;
         }
         let is_background = object.category == "terrain" && object.base_name == "ChunkBack";
@@ -635,13 +641,16 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
                 continue;
             }
             let lit = is_material_lit(&materials, component.material.as_deref());
-            let instance = make_instance(
+            let mut instance = make_instance(
                 [object.position[0], object.position[1]],
                 linear,
                 color,
                 geometry,
                 lit,
             );
+            if !is_background {
+                instance.flags |= FLAG_OBJECT | category_flag(&object.category);
+            }
             let key = sort_key(sorting.as_ref(), &layer_values, (0, 0));
             if material
                 .and_then(|material| material.get("shader"))
@@ -745,10 +754,20 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
     } else {
         let (ground_width, ground_height, ground_pixels) =
             load_wallhole_ground(export, wallhole_ground.as_deref(), &mut warnings)?;
+        let (sky_width, sky_height, sky_pixels) = build_wallhole_sky(
+            &atlas,
+            &wallhole_records,
+            &ground_pixels,
+            ground_width,
+            ground_height,
+        );
         Some(WallHoles {
             ground_width,
             ground_height,
             ground_pixels,
+            sky_width,
+            sky_height,
+            sky_pixels,
             holes: wallhole_records
                 .into_iter()
                 .map(|record| record.hole)
@@ -1529,6 +1548,58 @@ fn settle_fluid(mut fluid: Vec<u8>, solid: &[bool], width: u32, height: u32) -> 
     fluid
 }
 
+fn category_flag(category: &str) -> u32 {
+    let category = match category {
+        "player" => 1,
+        "scene" => 2,
+        _ => 0,
+    };
+    category << FLAG_CATEGORY_SHIFT
+}
+
+fn hidden_observer_ids(objects: &[ObjectRecord], run: &Value) -> HashSet<i64> {
+    let immortal = match run.get("runSettings") {
+        Some(Value::Object(settings)) => settings.get("immortalsnail"),
+        Some(Value::Array(settings)) => settings.iter().find_map(|item| {
+            let pair = item.as_array()?;
+            (pair.first()?.as_str()? == "immortalsnail").then(|| pair.get(1))?
+        }),
+        _ => None,
+    };
+    if immortal.and_then(Value::as_bool) == Some(true) {
+        return HashSet::new();
+    }
+    let roots: HashSet<i64> = objects
+        .iter()
+        .filter(|object| {
+            object
+                .components
+                .iter()
+                .any(|component| component.type_name == "Observer")
+        })
+        .map(|object| object.id)
+        .collect();
+    if roots.is_empty() {
+        return roots;
+    }
+    let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
+    for object in objects {
+        if let Some(parent) = object.parent {
+            children.entry(parent).or_default().push(object.id);
+        }
+    }
+    let mut hidden = HashSet::new();
+    let mut stack: Vec<i64> = roots.iter().copied().collect();
+    while let Some(id) = stack.pop() {
+        if hidden.insert(id)
+            && let Some(ids) = children.get(&id)
+        {
+            stack.extend(ids);
+        }
+    }
+    hidden
+}
+
 const LIQUID_TEXTURE_NAMES: [&str; 7] = [
     "WATERPLEASE",
     "algaewater",
@@ -1917,6 +1988,209 @@ fn build_wwmr(
         }
     }
     Ok(None)
+}
+
+fn build_wallhole_sky(
+    atlas: &Atlas,
+    records: &[WallHoleRecord],
+    ground: &[u8],
+    ground_width: u32,
+    ground_height: u32,
+) -> (u32, u32, Vec<u8>) {
+    let width = atlas.width;
+    let height = atlas.height;
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let mut processed = HashSet::new();
+    for record in records {
+        let uv = record.hole.instance.uv;
+        let x0 = (uv[0].min(uv[2]) * width as f32)
+            .round()
+            .clamp(0.0, width as f32) as u32;
+        let y0 = (uv[1].min(uv[3]) * height as f32)
+            .round()
+            .clamp(0.0, height as f32) as u32;
+        let x1 = (uv[0].max(uv[2]) * width as f32)
+            .round()
+            .clamp(0.0, width as f32) as u32;
+        let y1 = (uv[1].max(uv[3]) * height as f32)
+            .round()
+            .clamp(0.0, height as f32) as u32;
+        let sprite_width = x1.saturating_sub(x0);
+        let sprite_height = y1.saturating_sub(y0);
+        if sprite_width == 0 || sprite_height == 0 || !processed.insert((x0, y0, x1, y1)) {
+            continue;
+        }
+        let mut alpha = vec![0u8; sprite_width as usize * sprite_height as usize];
+        for y in 0..sprite_height {
+            for x in 0..sprite_width {
+                let source = ((y0 + y) * width + x0 + x) as usize * 4 + 3;
+                alpha[(y * sprite_width + x) as usize] = atlas.pixels[source];
+            }
+        }
+        let (centers, count) = blob_centers(&alpha, sprite_width, sprite_height);
+        if count == 0 {
+            continue;
+        }
+        for y in 0..sprite_height {
+            for x in 0..sprite_width {
+                let alpha = alpha[(y * sprite_width + x) as usize];
+                if alpha == 0 {
+                    continue;
+                }
+                let center = centers[(y * sprite_width + x) as usize];
+                let ux = 0.5 + (x as f32 + 0.5 - center[0]) / 640.0;
+                let uy = 0.5 - (y as f32 + 0.5 - center[1]) / 360.0;
+                let color = wallhole_sky(
+                    ux,
+                    uy,
+                    record.hole.top,
+                    record.hole.ground,
+                    ground,
+                    ground_width,
+                    ground_height,
+                );
+                let index = ((y0 + y) * width + x0 + x) as usize * 4;
+                pixels[index] = (color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                pixels[index + 1] = (color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                pixels[index + 2] = (color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                pixels[index + 3] = alpha;
+            }
+        }
+    }
+    (width, height, pixels)
+}
+
+fn blob_centers(alpha: &[u8], width: u32, height: u32) -> (Vec<[f32; 2]>, usize) {
+    const CELL: u32 = 8;
+    let grid_width = width.div_ceil(CELL);
+    let grid_height = height.div_ceil(CELL);
+    let mut grid = vec![false; (grid_width * grid_height) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            if alpha[(y * width + x) as usize] > 0 {
+                grid[((y / CELL) * grid_width + x / CELL) as usize] = true;
+            }
+        }
+    }
+    let mut labels = vec![-1i32; grid.len()];
+    let mut centers = Vec::new();
+    for sy in 0..grid_height {
+        for sx in 0..grid_width {
+            let start = (sy * grid_width + sx) as usize;
+            if !grid[start] || labels[start] >= 0 {
+                continue;
+            }
+            let label = centers.len() as i32;
+            let mut stack = vec![(sx, sy)];
+            labels[start] = label;
+            let mut sum_x = 0.0f32;
+            let mut sum_y = 0.0f32;
+            let mut count = 0u32;
+            while let Some((x, y)) = stack.pop() {
+                sum_x += (x as f32 + 0.5) * CELL as f32;
+                sum_y += (y as f32 + 0.5) * CELL as f32;
+                count += 1;
+                for (nx, ny) in [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ] {
+                    if nx < grid_width && ny < grid_height {
+                        let index = (ny * grid_width + nx) as usize;
+                        if grid[index] && labels[index] < 0 {
+                            labels[index] = label;
+                            stack.push((nx, ny));
+                        }
+                    }
+                }
+            }
+            centers.push([sum_x / count as f32, sum_y / count as f32]);
+        }
+    }
+    let mut per_pixel = vec![[0.0f32; 2]; (width * height) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let label = labels[((y / CELL) * grid_width + x / CELL) as usize];
+            if label >= 0 {
+                per_pixel[(y * width + x) as usize] = centers[label as usize];
+            }
+        }
+    }
+    (per_pixel, centers.len())
+}
+
+fn hash01(ix: i32, iy: i32) -> f32 {
+    let a = (iy as u32) ^ 0x41C6_4E6D;
+    let mut c = a.wrapping_mul(a.wrapping_add(ix as u32));
+    c ^= c >> 5;
+    c = c.wrapping_mul(0x27D4_EB2D);
+    (c >> 8) as f32 / 16_777_216.0
+}
+
+fn value_noise(x: f32, y: f32, scale: f32) -> f32 {
+    let px = x * scale;
+    let py = y * scale;
+    let ix = px.floor();
+    let iy = py.floor();
+    let fx0 = px - ix;
+    let fy0 = py - iy;
+    let fx = fx0 * fx0 * (3.0 - 2.0 * fx0);
+    let fy = fy0 * fy0 * (3.0 - 2.0 * fy0);
+    let ixi = ix as i32;
+    let iyi = iy as i32;
+    let v00 = hash01(ixi, iyi);
+    let v10 = hash01(ixi + 1, iyi);
+    let v01 = hash01(ixi, iyi + 1);
+    let v11 = hash01(ixi + 1, iyi + 1);
+    let bottom = v00 + (v10 - v00) * fx;
+    let top = v01 + (v11 - v01) * fx;
+    bottom + (top - bottom) * fy
+}
+
+fn wallhole_sky(
+    ux: f32,
+    uy: f32,
+    top: [f32; 4],
+    ground_color: [f32; 4],
+    ground: &[u8],
+    ground_width: u32,
+    ground_height: u32,
+) -> [f32; 3] {
+    let weight = (1.0 - uy.clamp(0.0, 1.0)).powi(2);
+    let mut color = [
+        ground_color[0] + weight * (top[0] - ground_color[0]),
+        ground_color[1] + weight * (top[1] - ground_color[1]),
+        ground_color[2] + weight * (top[2] - ground_color[2]),
+    ];
+    let nx = ux;
+    let ny = 1.0 - uy;
+    let noise = value_noise(nx, ny, 37.5) * 0.125
+        + value_noise(nx, ny, 18.75) * 0.25
+        + value_noise(nx, ny, 9.375) * 0.5;
+    let shaped = (noise * 0.64 - 0.217638) * 1.25 + 0.217638;
+    for channel in &mut color {
+        *channel += shaped * weight;
+    }
+    if ground_width > 0 && ground_height > 0 {
+        let gx = (ux * ground_width as f32).clamp(0.0, ground_width as f32 - 1.0) as usize;
+        let gy = (uy * ground_height as f32).clamp(0.0, ground_height as f32 - 1.0) as usize;
+        let index = (gy * ground_width as usize + gx) * 4;
+        let alpha = ground[index + 3] as f32 / 255.0;
+        for channel in 0..3 {
+            let value = ground[index + channel] as f32 / 255.0;
+            color[channel] += (value - color[channel]) * alpha;
+        }
+    }
+    let px = (ux * 2.0 - 1.0) * 1.7777778 + 0.7;
+    let py = ((1.0 - uy) * 2.0 - 1.0) - 0.5;
+    let t = (((px * px + py * py).sqrt() - 0.05) * 20.0).clamp(0.0, 1.0);
+    let t = t * t * (3.0 - 2.0 * t);
+    [
+        (1.0 + t * (color[0] - 1.0)).clamp(0.0, 1.0),
+        (1.0 + t * (color[1] - 1.0)).clamp(0.0, 1.0),
+        (1.0 + t * (color[2] - 1.0)).clamp(0.0, 1.0),
+    ]
 }
 
 fn material_property<'a>(material: Option<&'a Value>, name: &str) -> Option<&'a Value> {

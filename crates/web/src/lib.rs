@@ -243,8 +243,16 @@ impl MapViewer {
     }
 
     #[wasm_bindgen(js_name = setLayers)]
-    pub fn set_layers(&mut self, backgrounds: bool, liquids: bool, objects: bool) {
-        self.renderer.set_layers(backgrounds, liquids, objects);
+    pub fn set_layers(
+        &mut self,
+        backgrounds: bool,
+        liquids: bool,
+        world: bool,
+        player: bool,
+        scene: bool,
+    ) {
+        self.renderer
+            .set_layers(backgrounds, liquids, world, player, scene);
     }
 
     #[wasm_bindgen(js_name = lightingAvailable)]

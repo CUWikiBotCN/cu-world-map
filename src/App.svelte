@@ -15,7 +15,9 @@ let viewerBusy = $state(false)
 let viewerError = $state('')
 let backgroundsOn = $state(true)
 let liquidsOn = $state(true)
-let objectsOn = $state(true)
+let worldOn = $state(true)
+let playerOn = $state(true)
+let sceneOn = $state(true)
 let liftOn = $state(false)
 let stats = $state<ViewerStats | null>(null)
 let dragging = $state(false)
@@ -158,9 +160,11 @@ async function startViewer(handle: CuExport) {
     viewer = await createViewer(handle, element, width, height)
     backgroundsOn = true
     liquidsOn = true
-    objectsOn = true
+    worldOn = true
+    playerOn = true
+    sceneOn = true
     liftOn = false
-    viewer.setLayers(true, true, true)
+    viewer.setLayers(true, true, true, true, true)
     viewer.setShadowLift(false)
     viewer.focusCamera()
     resizeObserver = new ResizeObserver(onResize)
@@ -300,7 +304,7 @@ function toggleLighting() {
 }
 
 function applyLayers() {
-  viewer?.setLayers(backgroundsOn, liquidsOn, objectsOn)
+  viewer?.setLayers(backgroundsOn, liquidsOn, worldOn, playerOn, sceneOn)
   dirty = true
 }
 
@@ -314,8 +318,18 @@ function toggleLiquids() {
   applyLayers()
 }
 
-function toggleObjects() {
-  objectsOn = !objectsOn
+function toggleWorld() {
+  worldOn = !worldOn
+  applyLayers()
+}
+
+function togglePlayer() {
+  playerOn = !playerOn
+  applyLayers()
+}
+
+function toggleScene() {
+  sceneOn = !sceneOn
   applyLayers()
 }
 
@@ -451,9 +465,24 @@ function layerKind(s: ExportSummary): string {
           >
           <button
             type="button"
-            class:off={!objectsOn}
-            aria-pressed={objectsOn}
-            onclick={toggleObjects}>摆件</button
+            class:off={!worldOn}
+            aria-pressed={worldOn}
+            title="导出里的 Unity world 分类"
+            onclick={toggleWorld}>世界</button
+          >
+          <button
+            type="button"
+            class:off={!playerOn}
+            aria-pressed={playerOn}
+            title="导出里的 Unity player 分类"
+            onclick={togglePlayer}>玩家</button
+          >
+          <button
+            type="button"
+            class:off={!sceneOn}
+            aria-pressed={sceneOn}
+            title="导出里的 Unity scene 分类"
+            onclick={toggleScene}>场景</button
           >
           <span class="divider"></span>
           <button type="button" class:on={liftOn} aria-pressed={liftOn} onclick={toggleLift}>
