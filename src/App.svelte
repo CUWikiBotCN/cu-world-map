@@ -32,7 +32,17 @@ let lastPointer: [number, number] = [0, 0]
 
 onMount(() => {
   void detectWebgpu()
-  return () => stopViewer()
+  window.addEventListener('dragover', onWindowDragOver)
+  window.addEventListener('dragleave', onWindowDragLeave)
+  window.addEventListener('drop', onWindowDrop)
+  window.addEventListener('dragend', onWindowDragEnd)
+  return () => {
+    window.removeEventListener('dragover', onWindowDragOver)
+    window.removeEventListener('dragleave', onWindowDragLeave)
+    window.removeEventListener('drop', onWindowDrop)
+    window.removeEventListener('dragend', onWindowDragEnd)
+    stopViewer()
+  }
 })
 
 async function detectWebgpu() {
@@ -70,19 +80,30 @@ function onInput(event: Event) {
   void handleFile(target.files?.[0])
 }
 
-function onDragOver(event: DragEvent) {
+function hasFiles(event: DragEvent): boolean {
+  return event.dataTransfer?.types.includes('Files') ?? false
+}
+
+function onWindowDragOver(event: DragEvent) {
+  if (!hasFiles(event)) return
   event.preventDefault()
   dropActive = true
 }
 
-function onDragLeave() {
-  dropActive = false
+function onWindowDragLeave(event: DragEvent) {
+  if (!hasFiles(event)) return
+  if (event.relatedTarget === null) dropActive = false
 }
 
-function onDrop(event: DragEvent) {
+function onWindowDrop(event: DragEvent) {
+  if (!hasFiles(event)) return
   event.preventDefault()
   dropActive = false
   void handleFile(event.dataTransfer?.files?.[0])
+}
+
+function onWindowDragEnd() {
+  dropActive = false
 }
 
 async function handleFile(file: File | undefined) {
@@ -460,7 +481,9 @@ function layerKind(s: ExportSummary): string {
           <div class="map-overlay error">{viewerError}</div>
         {/if}
       </div>
-      <p class="map-hint">拖动平移，滚轮或双击缩放。文件只在本地读取，不会上传。</p>
+      <p class="map-hint">
+        拖动平移，滚轮或双击缩放。换文件可直接把 .cuwe.zip 拖进窗口；文件只在本地读取，不会上传。
+      </p>
     </section>
 
     <details class="summary-panel">
@@ -560,9 +583,6 @@ function layerKind(s: ExportSummary): string {
       aria-label="选择 CuWorldExport 导出包"
       onclick={openPicker}
       onkeydown={onKeydown}
-      ondragover={onDragOver}
-      ondragleave={onDragLeave}
-      ondrop={onDrop}
     >
       <span class="drop-icon" aria-hidden="true">{busy ? '◌' : '⇩'}</span>
       <strong>{busy ? '正在读取导出包…' : '把 .cuwe.zip 拖到这里'}</strong>
@@ -585,6 +605,16 @@ function layerKind(s: ExportSummary): string {
     aria-label="选择导出包"
     onchange={onInput}
   />
+
+  {#if dropActive}
+    <div class="drop-overlay" aria-hidden="true">
+      <div class="drop-overlay-card">
+        <span class="drop-icon">⇩</span>
+        <strong>松开以打开压缩包</strong>
+        <span>会替换当前地图，文件只在本地读取</span>
+      </div>
+    </div>
+  {/if}
 
   <footer>
     <span>
@@ -837,6 +867,37 @@ function layerKind(s: ExportSummary): string {
     border-color: color-mix(in srgb, var(--accent) 55%, transparent);
     color: var(--accent);
     background: var(--accent-dim);
+  }
+
+  .drop-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    display: grid;
+    place-items: center;
+    background: rgb(4 8 12 / 72%);
+    backdrop-filter: blur(3px);
+    pointer-events: none;
+  }
+
+  .drop-overlay-card {
+    display: grid;
+    justify-items: center;
+    gap: 0.35rem;
+    padding: 1.4rem 2rem;
+    border: 1px dashed var(--accent);
+    border-radius: 16px;
+    background: rgb(7 11 14 / 92%);
+    text-align: center;
+  }
+
+  .drop-overlay-card strong {
+    font-size: 1.05rem;
+  }
+
+  .drop-overlay-card span:last-child {
+    color: var(--muted);
+    font-size: 0.85rem;
   }
 
   .map-hud {
