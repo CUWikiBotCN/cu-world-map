@@ -1867,9 +1867,9 @@ struct ExtraXform {
 /// The game only simulates near the camera, so the export can still hold fluid that
 /// would fall or drain as soon as the player approached it.
 ///
-/// The bottom-row drain (y <= 2) and groundwater/algae merge follow the private
-/// renderer's `liquids.py`, which documents itself as a SimulationStep port. The game
-/// source was not available to confirm those two extra rules independently.
+/// The private renderer's `liquids.py` also drains the bottom rows and merges
+/// groundwater with algae. Those extra rules have no independent source, so they
+/// are deliberately not applied here.
 fn settle_fluid(mut fluid: Vec<u8>, solid: &[bool], width: u32, height: u32) -> Vec<u8> {
     let width = width as usize;
     let height = height as usize;
@@ -1891,26 +1891,16 @@ fn settle_fluid(mut fluid: Vec<u8>, solid: &[bool], width: u32, height: u32) -> 
         }
         for (x, y) in positions {
             let index = x * height + y;
-            let mut value = fluid[index];
+            let value = fluid[index];
             if value == 0 {
                 continue;
             }
             let below_index = index - 1;
             if fluid[below_index] == 0 && !solid[below_index] {
-                if y <= 2 {
-                    fluid[index] = 0;
-                } else {
-                    fluid[index] = 0;
-                    fluid[below_index] = value;
-                }
+                fluid[index] = 0;
+                fluid[below_index] = value;
                 moved += 1;
                 continue;
-            }
-            let below = fluid[below_index];
-            if (value == 2 && below == 1) || (value == 1 && below == 2) {
-                fluid[below_index] = 2;
-                fluid[index] = 2;
-                value = 2;
             }
             let right_index = (x + 1) * height + y;
             let left_index = (x - 1) * height + y;
