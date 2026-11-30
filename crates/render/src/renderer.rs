@@ -542,10 +542,20 @@ impl Renderer {
                 bind_group_layouts: &[Some(&light_pass_layout)],
                 immediate_size: 0,
             });
-        let light_pipeline =
-            create_light_pipeline(device, &light_pipeline_layout, &light_shader, SCENE_FORMAT);
-        let volume_pipeline =
-            create_light_pipeline(device, &light_pipeline_layout, &light_shader, SCENE_FORMAT);
+        let light_pipeline = create_light_pipeline(
+            device,
+            &light_pipeline_layout,
+            &light_shader,
+            SCENE_FORMAT,
+            true,
+        );
+        let volume_pipeline = create_light_pipeline(
+            device,
+            &light_pipeline_layout,
+            &light_shader,
+            SCENE_FORMAT,
+            true,
+        );
 
         let wallhole_ground_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -626,8 +636,13 @@ impl Renderer {
             bind_group_layouts: &[Some(&wwmr_layout)],
             immediate_size: 0,
         });
-        let wwmr_pipeline =
-            create_light_pipeline(device, &wwmr_pipeline_layout, &wwmr_shader, SCENE_FORMAT);
+        let wwmr_pipeline = create_light_pipeline(
+            device,
+            &wwmr_pipeline_layout,
+            &wwmr_shader,
+            SCENE_FORMAT,
+            false,
+        );
         let wwmr_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wwmr uniforms"),
             size: std::mem::size_of::<WwmrUniforms>() as wgpu::BufferAddress,
@@ -2146,7 +2161,13 @@ fn create_light_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     target_format: wgpu::TextureFormat,
+    instanced: bool,
 ) -> wgpu::RenderPipeline {
+    let vertex_buffers: &[Option<wgpu::VertexBufferLayout>] = if instanced {
+        &[Some(LightInstance::LAYOUT)]
+    } else {
+        &[]
+    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("light pipeline"),
         layout: Some(layout),
@@ -2154,7 +2175,7 @@ fn create_light_pipeline(
             module: shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
-            buffers: &[Some(LightInstance::LAYOUT)],
+            buffers: vertex_buffers,
         },
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,
