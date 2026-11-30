@@ -94,6 +94,7 @@ pub struct Scene {
     pub lighting: Option<Lighting>,
     pub grading: Option<crate::grading::Grading>,
     pub bloom: Option<crate::bloom::BloomSettings>,
+    pub wwmr: Option<WwmrLight>,
     pub post: PostSettings,
     pub stats: SceneStats,
     pub warnings: Vec<String>,
@@ -103,6 +104,15 @@ pub struct Scene {
 pub struct PostSettings {
     pub posterize_steps: f32,
     pub brightness: f32,
+}
+
+pub struct WwmrLight {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub origin: [f32; 2],
+    pub inv_size: [f32; 2],
+    pub color: [f32; 3],
 }
 
 pub struct WallHoles {
@@ -149,6 +159,7 @@ pub struct SceneStats {
     pub lighting_available: bool,
     pub wallholes: u64,
     pub grading_bytes: u64,
+    pub wwmr: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -216,6 +227,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
 
     let (atlas, sprite_refs) = build_atlas(export, &sprites, &mut warnings)?;
     let white_uv = atlas.entries[WHITE_KEY].uv;
+    let wwmr = build_wwmr(export, world, &objects, &sprites, &mut warnings)?;
 
     let mut chunk_builders: BTreeMap<(i32, i32), ChunkBuilder> = BTreeMap::new();
     for record in &chunks_file.chunks {
@@ -767,6 +779,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         grading_bytes: grading
             .as_ref()
             .map_or(0, |grading| grading.pixels.len() as u64),
+        wwmr: wwmr.is_some(),
     };
 
     Ok(Scene {
@@ -789,6 +802,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         lighting,
         grading,
         bloom,
+        wwmr,
         post,
         stats,
         warnings,
@@ -1261,6 +1275,8 @@ struct Component {
     #[serde(default)]
     light_type: Option<String>,
     #[serde(default)]
+    cookie_sprite: Option<String>,
+    #[serde(default)]
     intensity: Option<f32>,
     #[serde(default)]
     inner_radius: Option<f32>,
@@ -1598,6 +1614,102 @@ fn try_pack(
     Some((entries, pixels))
 }
 
+fn build_wwmr(
+    export: &Export,
+    world: &World,
+    objects: &[ObjectRecord],
+    sprites: &BTreeMap<String, SpriteInfo>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<WwmrLight>, SceneError> {
+    let anchor = world
+        .camera
+        .as_ref()
+        .map(|camera| [camera.position[0], camera.position[1]])
+        .unwrap_or([0.0, 0.0]);
+    for object in objects {
+        if !object.active_in_hierarchy
+            || !OBJECT_CATEGORIES.contains(&object.category.as_str())
+            || !object
+                .components
+                .iter()
+                .any(|component| component.type_name == "WWMRLight")
+        {
+            continue;
+        }
+        for component in &object.components {
+            if !component.type_name.ends_with("Light2D")
+                || component.enabled == Some(false)
+                || component.light_type.as_deref() != Some("Sprite")
+            {
+                continue;
+            }
+            let Some(cookie) = component.cookie_sprite.as_ref() else {
+                continue;
+            };
+            let Some(info) = sprites.get(cookie) else {
+                continue;
+            };
+            let Some(png) = info.png.as_ref() else {
+                continue;
+            };
+            if info.pixels_per_unit <= 0.0 {
+                continue;
+            }
+            let bytes = match export.read_file(png) {
+                Ok(bytes) => bytes,
+                Err(ExportError::MissingFile(_)) => {
+                    warnings.push(format!("WWMRLight cookie {png} is missing"));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .map_err(|source| SceneError::Image {
+                    path: png.clone(),
+                    source,
+                })?
+                .to_rgba8();
+            let (width, height) = image.dimensions();
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let base = info.texture_rect.unwrap_or(info.rect);
+            let offset = if info.texture_rect.is_some() {
+                info.texture_rect_offset.unwrap_or([0.0, 0.0])
+            } else {
+                [0.0, 0.0]
+            };
+            let png_rect = info.png_rect.unwrap_or(info.rect);
+            let pivot = [
+                info.pivot[0] - (offset[0] + png_rect[0] - base[0]),
+                info.pivot[1] - (offset[1] + png_rect[1] - base[1]),
+            ];
+            let color = component.color.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let intensity = component.intensity.unwrap_or(1.0);
+            let origin = [
+                anchor[0] * 0.74 - pivot[0] / info.pixels_per_unit,
+                anchor[1] * 0.74 - pivot[1] / info.pixels_per_unit,
+            ];
+            return Ok(Some(WwmrLight {
+                width,
+                height,
+                pixels: image.into_raw(),
+                origin,
+                inv_size: [
+                    info.pixels_per_unit / width as f32,
+                    info.pixels_per_unit / height as f32,
+                ],
+                color: [
+                    color[0] * intensity * color[3],
+                    color[1] * intensity * color[3],
+                    color[2] * intensity * color[3],
+                ],
+            }));
+        }
+    }
+    Ok(None)
+}
+
 fn material_property<'a>(material: Option<&'a Value>, name: &str) -> Option<&'a Value> {
     material?.get("properties")?.get(name)?.get("value")
 }
@@ -1858,6 +1970,7 @@ mod tests {
         assert!(!scene.stats.lighting_available);
         assert_eq!(scene.backgrounds.len(), 4);
         assert!(scene.wallholes.is_none());
+        assert!(scene.wwmr.is_none());
         assert!(!scene.below.is_empty());
         assert!(!scene.above.is_empty());
     }

@@ -25,6 +25,13 @@ pub struct Renderer {
     light_pipeline: wgpu::RenderPipeline,
     volume_pipeline: wgpu::RenderPipeline,
     wallhole_pipeline: wgpu::RenderPipeline,
+    wwmr_pipeline: wgpu::RenderPipeline,
+    wwmr_bind_group: Option<wgpu::BindGroup>,
+    wwmr_uniform: wgpu::Buffer,
+    wwmr_origin: [f32; 2],
+    wwmr_inv_size: [f32; 2],
+    wwmr_color: [f32; 3],
+    _wwmr_texture: Option<wgpu::Texture>,
     post_pipeline: wgpu::RenderPipeline,
     post_layout: wgpu::BindGroupLayout,
     post_uniform: wgpu::Buffer,
@@ -152,6 +159,15 @@ struct PostUniforms {
     brightness: f32,
     exposure: f32,
     lut_size: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct WwmrUniforms {
+    light_rect: [f32; 4],
+    origin: [f32; 4],
+    inv_size: [f32; 4],
+    color: [f32; 4],
 }
 
 #[repr(C)]
@@ -563,6 +579,129 @@ impl Renderer {
             &wallhole_shader,
             SCENE_FORMAT,
         );
+
+        let wwmr_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wwmr layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let wwmr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wwmr shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("wwmr.wgsl").into()),
+        });
+        let wwmr_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wwmr pipeline layout"),
+            bind_group_layouts: &[Some(&wwmr_layout)],
+            immediate_size: 0,
+        });
+        let wwmr_pipeline =
+            create_light_pipeline(device, &wwmr_pipeline_layout, &wwmr_shader, SCENE_FORMAT);
+        let wwmr_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wwmr uniforms"),
+            size: std::mem::size_of::<WwmrUniforms>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (wwmr_bind_group, wwmr_texture, wwmr_origin, wwmr_inv_size, wwmr_color) =
+            if let Some(wwmr) = &scene.wwmr {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("wwmr cookie"),
+                    size: wgpu::Extent3d {
+                        width: wwmr.width,
+                        height: wwmr.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &wwmr.pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(wwmr.width * 4),
+                        rows_per_image: Some(wwmr.height),
+                    },
+                    wgpu::Extent3d {
+                        width: wwmr.width,
+                        height: wwmr.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("wwmr sampler"),
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                    address_mode_u: wgpu::AddressMode::MirrorRepeat,
+                    address_mode_v: wgpu::AddressMode::MirrorRepeat,
+                    address_mode_w: wgpu::AddressMode::MirrorRepeat,
+                    ..Default::default()
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("wwmr bind group"),
+                    layout: &wwmr_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wwmr_uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                    ],
+                });
+                (
+                    Some(bind_group),
+                    Some(texture),
+                    wwmr.origin,
+                    wwmr.inv_size,
+                    wwmr.color,
+                )
+            } else {
+                (None, None, [0.0, 0.0], [0.0, 0.0], [0.0, 0.0, 0.0])
+            };
 
         let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("post layout"),
@@ -1080,6 +1219,13 @@ impl Renderer {
             light_pipeline,
             volume_pipeline,
             wallhole_pipeline,
+            wwmr_pipeline,
+            wwmr_bind_group,
+            wwmr_uniform,
+            wwmr_origin,
+            wwmr_inv_size,
+            wwmr_color,
+            _wwmr_texture: wwmr_texture,
             post_pipeline,
             post_layout,
             post_uniform,
@@ -1767,13 +1913,32 @@ impl Renderer {
             color_attachments: &[attachment],
             ..Default::default()
         });
-        if self.light_count == 0 {
-            return;
+        if self.light_count > 0 {
+            pass.set_pipeline(&self.light_pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.set_vertex_buffer(0, light_instances.slice(..));
+            pass.draw(0..6, 0..self.light_count);
         }
-        pass.set_pipeline(&self.light_pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.set_vertex_buffer(0, light_instances.slice(..));
-        pass.draw(0..6, 0..self.light_count);
+        if let Some(wwmr_bind_group) = &self.wwmr_bind_group {
+            self.queue.write_buffer(
+                &self.wwmr_uniform,
+                0,
+                bytemuck::bytes_of(&WwmrUniforms {
+                    light_rect: map.world_rect,
+                    origin: [self.wwmr_origin[0], self.wwmr_origin[1], 0.0, 0.0],
+                    inv_size: [self.wwmr_inv_size[0], self.wwmr_inv_size[1], 0.0, 0.0],
+                    color: [
+                        self.wwmr_color[0],
+                        self.wwmr_color[1],
+                        self.wwmr_color[2],
+                        1.0,
+                    ],
+                }),
+            );
+            pass.set_pipeline(&self.wwmr_pipeline);
+            pass.set_bind_group(0, wwmr_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 
     fn draw_liquid_layer(

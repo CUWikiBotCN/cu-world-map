@@ -97,6 +97,7 @@ export interface SceneStats {
   lighting_available: boolean
   wallholes: number
   grading_bytes: number
+  wwmr: boolean
 }
 
 export interface ViewerStats {
