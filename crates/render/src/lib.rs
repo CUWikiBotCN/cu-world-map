@@ -8,6 +8,7 @@ pub mod camera;
 pub mod grading;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod headless;
+pub mod pick;
 pub mod renderer;
 pub mod scene;
 pub mod visibility;

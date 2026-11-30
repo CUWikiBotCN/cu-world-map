@@ -111,6 +111,7 @@ pub struct Renderer {
     object_visibility_bind_group: wgpu::BindGroup,
     object_meta: Vec<crate::scene::ObjectMeta>,
     observer_default_hidden: bool,
+    pick_index: std::sync::Arc<crate::pick::PickIndex>,
     layers: Vec<MapLayer>,
     chunks: Vec<ChunkGpu>,
     backdrop: wgpu::Buffer,
@@ -126,9 +127,8 @@ pub struct Renderer {
     above: Option<wgpu::Buffer>,
     above_count: u32,
     background: wgpu::Color,
-    liquid_above_blocks: bool,
     has_liquids: bool,
-    liquid_layer: Option<LiquidLayer>,
+    liquid_layers: [Option<LiquidLayer>; 2],
     lighting_available: bool,
     lighting_enabled: bool,
     ambient: wgpu::Color,
@@ -150,7 +150,8 @@ struct ChunkGpu {
     max: [f32; 2],
     buffer: Option<wgpu::Buffer>,
     block_count: u32,
-    liquid_count: u32,
+    liquid_below_count: u32,
+    liquid_above_count: u32,
 }
 
 struct LiquidLayer {
@@ -345,37 +346,62 @@ impl Renderer {
             height: scene.atlas_height.max(1),
             depth_or_array_layers: 1,
         };
+        let mip_level_count = 32 - atlas_size.width.max(atlas_size.height).leading_zeros();
         let atlas = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sprite atlas"),
             size: atlas_size,
-            mip_level_count: 1,
+            mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &atlas,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &scene.atlas_pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(scene.atlas_width * 4),
-                rows_per_image: Some(scene.atlas_height),
-            },
-            atlas_size,
-        );
+        let base_atlas = image::RgbaImage::from_raw(
+            atlas_size.width,
+            atlas_size.height,
+            scene.atlas_pixels.clone(),
+        )
+        .expect("atlas dimensions match its pixel buffer");
+        for level in 0..mip_level_count {
+            let width = (atlas_size.width >> level).max(1);
+            let height = (atlas_size.height >> level).max(1);
+            let image = if level == 0 {
+                base_atlas.clone()
+            } else {
+                image::imageops::resize(
+                    &base_atlas,
+                    width,
+                    height,
+                    image::imageops::FilterType::Triangle,
+                )
+            };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &atlas,
+                    mip_level: level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                image.as_raw(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sprite sampler"),
             mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
@@ -1416,7 +1442,8 @@ impl Renderer {
                 max: chunk.max,
                 buffer: upload_instances(device, "chunk instances", &chunk.instances),
                 block_count: chunk.block_count,
-                liquid_count: chunk.liquid_count,
+                liquid_below_count: chunk.liquid_below_count,
+                liquid_above_count: chunk.liquid_above_count,
             })
             .collect();
         let below = upload_instances(device, "below instances", &scene.below);
@@ -1636,6 +1663,7 @@ impl Renderer {
             object_visibility_bind_group,
             object_meta: scene.objects.clone(),
             observer_default_hidden: scene.observer_default_hidden,
+            pick_index: scene.pick.clone(),
             layers: DEFAULT_LAYERS.to_vec(),
             chunks,
             backdrop,
@@ -1656,9 +1684,8 @@ impl Renderer {
                 b: 0.0044,
                 a: 1.0,
             },
-            liquid_above_blocks: scene.liquid_sort > scene.block_sort,
             has_liquids,
-            liquid_layer: None,
+            liquid_layers: [None, None],
             lighting_available,
             lighting_enabled: lighting_available,
             ambient,
@@ -1799,6 +1826,22 @@ impl Renderer {
         }
     }
 
+    pub fn pick(
+        &self,
+        world_x: f32,
+        world_y: f32,
+        settings: &cu_world_map_core::ViewSettings,
+    ) -> crate::pick::PickResult {
+        let visible_types = crate::visibility::type_bits(settings, &self.type_meta);
+        let visible_objects = crate::visibility::object_bits(
+            settings,
+            &self.object_meta,
+            self.observer_default_hidden,
+        );
+        self.pick_index
+            .pick(world_x, world_y, &visible_types, &visible_objects)
+    }
+
     pub fn set_layers(
         &mut self,
         backgrounds: bool,
@@ -1858,8 +1901,8 @@ impl Renderer {
                 draw_buffer(pass, self.below.as_ref(), self.below_count);
             }
             MapLayer::LiquidBelow => {
-                if self.show_liquids && !self.liquid_above_blocks {
-                    self.blit_liquids(pass, light_group);
+                if self.show_liquids {
+                    self.blit_liquids(pass, light_group, 0);
                 }
             }
             MapLayer::Terrain => {
@@ -1868,8 +1911,8 @@ impl Renderer {
                 }
             }
             MapLayer::LiquidAbove => {
-                if self.show_liquids && self.liquid_above_blocks {
-                    self.blit_liquids(pass, light_group);
+                if self.show_liquids {
+                    self.blit_liquids(pass, light_group, 1);
                 }
             }
             MapLayer::AboveObjects => {
@@ -1899,7 +1942,7 @@ impl Renderer {
 
         let lighting = self.lighting_available && self.lighting_enabled;
         if self.has_liquids {
-            self.ensure_liquid_layer(width, height);
+            self.ensure_liquid_layers(width, height);
         }
         if lighting {
             self.ensure_light_map(camera);
@@ -1921,6 +1964,9 @@ impl Renderer {
                 light_rect,
                 params: [
                     if lighting { 1.0 } else { 0.0 },
+                    // Game reference view: 1920x1080 with pixelate at 3x renders 640x360
+                    // pixels over 80x45 world units. The map has no single camera, so
+                    // screen-space liquid noise is tiled over 80x45 world units.
                     80.0,
                     45.0,
                     self.category_mask as f32,
@@ -1947,7 +1993,8 @@ impl Renderer {
         };
 
         if self.has_liquids && self.show_liquids {
-            self.draw_liquid_layer(encoder, &visible, light_group);
+            self.draw_liquid_layer(encoder, &visible, light_group, 0);
+            self.draw_liquid_layer(encoder, &visible, light_group, 1);
         }
 
         let scene_view = &self
@@ -2311,60 +2358,65 @@ impl Renderer {
         });
     }
 
-    fn ensure_liquid_layer(&mut self, width: u32, height: u32) {
-        if self
-            .liquid_layer
-            .as_ref()
-            .is_some_and(|layer| layer.width == width && layer.height == height)
-        {
+    fn ensure_liquid_layers(&mut self, width: u32, height: u32) {
+        if self.liquid_layers.iter().all(|layer| {
+            layer
+                .as_ref()
+                .is_some_and(|layer| layer.width == width && layer.height == height)
+        }) {
             return;
         }
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("liquid layer"),
-            size: wgpu::Extent3d {
+        let mut layers = [None, None];
+        for slot in &mut layers {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("liquid layer"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("liquid layer sampler"),
+                mag_filter: wgpu::FilterMode::Nearest,
+                min_filter: wgpu::FilterMode::Nearest,
+                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                ..Default::default()
+            });
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("liquid layer bind group"),
+                layout: &self.blit_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            });
+            *slot = Some(LiquidLayer {
                 width,
                 height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: SCENE_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("liquid layer sampler"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("liquid layer bind group"),
-            layout: &self.blit_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-        self.liquid_layer = Some(LiquidLayer {
-            width,
-            height,
-            _texture: texture,
-            view,
-            bind_group,
-        });
+                _texture: texture,
+                view,
+                bind_group,
+            });
+        }
+        self.liquid_layers = layers;
     }
 
     fn ensure_light_map(&mut self, camera: &ViewCamera) {
@@ -2495,8 +2547,9 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         chunks: &[&ChunkGpu],
         light_group: &wgpu::BindGroup,
+        layer_index: usize,
     ) {
-        let Some(layer) = &self.liquid_layer else {
+        let Some(layer) = &self.liquid_layers[layer_index] else {
             return;
         };
         let attachment = Some(wgpu::RenderPassColorAttachment {
@@ -2526,11 +2579,16 @@ impl Renderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_bind_group(1, light_group, &[]);
         }
-        draw_chunk_liquids(&mut pass, chunks);
+        draw_chunk_liquids(&mut pass, chunks, layer_index);
     }
 
-    fn blit_liquids(&self, pass: &mut wgpu::RenderPass<'_>, light_group: &wgpu::BindGroup) {
-        let Some(layer) = &self.liquid_layer else {
+    fn blit_liquids(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        light_group: &wgpu::BindGroup,
+        layer_index: usize,
+    ) {
+        let Some(layer) = &self.liquid_layers[layer_index] else {
             return;
         };
         pass.set_pipeline(&self.blit_pipeline);
@@ -2905,18 +2963,24 @@ fn draw_chunk_blocks(pass: &mut wgpu::RenderPass<'_>, chunks: &[&ChunkGpu]) {
     }
 }
 
-fn draw_chunk_liquids(pass: &mut wgpu::RenderPass<'_>, chunks: &[&ChunkGpu]) {
+fn draw_chunk_liquids(pass: &mut wgpu::RenderPass<'_>, chunks: &[&ChunkGpu], layer_index: usize) {
     for chunk in chunks {
         let Some(buffer) = &chunk.buffer else {
             continue;
         };
-        if chunk.liquid_count == 0 {
+        let (start, count) = if layer_index == 0 {
+            (chunk.block_count, chunk.liquid_below_count)
+        } else {
+            (
+                chunk.block_count + chunk.liquid_below_count,
+                chunk.liquid_above_count,
+            )
+        };
+        if count == 0 {
             continue;
         }
-        let start = chunk.block_count;
-        let end = start + chunk.liquid_count;
         pass.set_vertex_buffer(0, buffer.slice(..));
-        pass.draw(0..6, start..end);
+        pass.draw(0..6, start..start + count);
     }
 }
 

@@ -4,7 +4,9 @@
 //! layer centre), y up. Instances carry world-space axes so the vertex shader
 //! only has to evaluate `center + axis_x * x + axis_y * y`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use cu_world_map_core::{
@@ -14,6 +16,8 @@ use image::RgbaImage;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+
+use crate::pick::{PickIndex, PickObject};
 
 const ATLAS_SIZES: [u32; 5] = [512, 1024, 2048, 4096, 8192];
 const ATLAS_PAD: u32 = 1;
@@ -101,6 +105,7 @@ pub struct Scene {
     pub types: Vec<TypeMeta>,
     pub objects: Vec<ObjectMeta>,
     pub observer_default_hidden: bool,
+    pub pick: Arc<PickIndex>,
     pub atlas_width: u32,
     pub atlas_height: u32,
     pub atlas_pixels: Vec<u8>,
@@ -171,9 +176,11 @@ pub struct ChunkInstances {
     pub cy: i32,
     pub min: [f32; 2],
     pub max: [f32; 2],
-    /// Blocks first, then liquids.
+    /// Blocks first, then below-block liquids, then above-block liquids.
     pub instances: Vec<Instance>,
     pub block_count: u32,
+    pub liquid_below_count: u32,
+    pub liquid_above_count: u32,
     pub liquid_count: u32,
 }
 
@@ -295,7 +302,16 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         .max()
         .unwrap_or((block_sort.0 + 1, 0));
 
-    let (atlas, sprite_refs) = build_atlas(export, &sprites, &mut warnings)?;
+    let line_texture_keys: BTreeSet<String> = objects
+        .iter()
+        .flat_map(|object| object.components.iter())
+        .filter(|component| component.type_name == "UnityEngine.LineRenderer")
+        .filter_map(|component| component.main_texture.clone())
+        .collect();
+    let atlas_data = build_atlas(export, &sprites, &line_texture_keys, &mut warnings)?;
+    let atlas = atlas_data.atlas;
+    let sprite_refs = atlas_data.sprites;
+    let line_refs = atlas_data.lines;
     let white_uv = atlas.entries[WHITE_KEY].uv;
     let wwmr = build_wwmr(export, world, &objects, &sprites, &mut warnings)?;
 
@@ -307,6 +323,8 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
                 cx: record.cx,
                 cy: record.cy,
                 instances: Vec::new(),
+                liquid_below: Vec::new(),
+                liquid_above: Vec::new(),
                 block_count: 0,
             });
     }
@@ -341,6 +359,35 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
             message: format!("{} bytes, expected {cells}", xforms.len()),
         });
     }
+    let block_ids: Vec<u16> = blocks
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let block_names: Vec<String> = palette
+        .tiles
+        .iter()
+        .enumerate()
+        .map(|(index, tile)| {
+            tile.block_info
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("#{index}"))
+        })
+        .collect();
+    let liquid_names: Vec<String> = liquids
+        .liquids
+        .iter()
+        .enumerate()
+        .map(|(index, liquid)| {
+            liquid
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("liquid {index}"))
+        })
+        .collect();
     let extra_xforms = read_extra_xforms(export)?;
 
     let tile_refs: Vec<Option<TileRef>> = palette
@@ -368,7 +415,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
     let mut cell = 0usize;
     for x in 0..width {
         for y in 0..height {
-            let block = u16::from_le_bytes([blocks[cell * 2], blocks[cell * 2 + 1]]);
+            let block = block_ids[cell];
             let code = xforms[cell];
             solid[cell] = block != 0;
             cell += 1;
@@ -398,6 +445,8 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
                     cx: (x / chunk_size) as i32,
                     cy: (y / chunk_size) as i32,
                     instances: Vec::new(),
+                    liquid_below: Vec::new(),
+                    liquid_above: Vec::new(),
                     block_count: 0,
                 })
                 .instances
@@ -428,6 +477,11 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         .liquids
         .iter()
         .map(|liquid| is_material_lit(&materials, liquid.material.as_deref()))
+        .collect();
+    let liquid_sorts: Vec<(i64, i64)> = liquids
+        .liquids
+        .iter()
+        .map(|liquid| sort_key(liquid.sorting.as_ref(), &layer_values, liquid_sort))
         .collect();
     let rule = &liquids.surface_rule;
     let cell_size = rule.cell_size.max(0.01);
@@ -474,16 +528,21 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
             );
             instance.flags |= FLAG_LIQUID;
             instance.tile_repeat = [kind as f32, if surface { 1.0 } else { 0.0 }];
-            chunk_builders
+            let builder = chunk_builders
                 .entry(((x / chunk_size) as i32, (y / chunk_size) as i32))
                 .or_insert_with(|| ChunkBuilder {
                     cx: (x / chunk_size) as i32,
                     cy: (y / chunk_size) as i32,
                     instances: Vec::new(),
+                    liquid_below: Vec::new(),
+                    liquid_above: Vec::new(),
                     block_count: 0,
-                })
-                .instances
-                .push(instance);
+                });
+            if liquid_sorts.get(kind).copied().unwrap_or(liquid_sort) <= block_sort {
+                builder.liquid_below.push(instance);
+            } else {
+                builder.liquid_above.push(instance);
+            }
             liquid_instances += 1;
         }
     }
@@ -492,7 +551,12 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         .into_values()
         .map(|builder| {
             let block_count = builder.block_count;
-            let liquid_count = builder.instances.len() as u32 - block_count;
+            let liquid_below_count = builder.liquid_below.len() as u32;
+            let liquid_above_count = builder.liquid_above.len() as u32;
+            let liquid_count = liquid_below_count + liquid_above_count;
+            let mut instances = builder.instances;
+            instances.extend(builder.liquid_below);
+            instances.extend(builder.liquid_above);
             let min = [
                 builder.cx as f32 * chunk_size as f32 - half_w,
                 builder.cy as f32 * chunk_size as f32 - half_h,
@@ -506,8 +570,10 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
                 cy: builder.cy,
                 min,
                 max,
-                instances: builder.instances,
+                instances,
                 block_count,
+                liquid_below_count,
+                liquid_above_count,
                 liquid_count,
             }
         })
@@ -797,15 +863,25 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
                 warnings.push(format!("line {} has zero length", object.id));
                 continue;
             }
-            if component.main_texture.is_some()
-                || component
-                    .texture_mode
-                    .as_deref()
-                    .is_some_and(|mode| mode != "Stretch")
-            {
+            let texture_mode = component.texture_mode.as_deref().unwrap_or("Stretch");
+            let line_texture = component
+                .main_texture
+                .as_ref()
+                .and_then(|key| line_refs.get(key));
+            if component.main_texture.is_some() && line_texture.is_none() {
                 warnings.push(format!(
-                    "line {} uses a texture mode that is drawn as a flat colour",
-                    object.id
+                    "line {} texture {} is unavailable; using a flat colour",
+                    object.id,
+                    component.main_texture.as_deref().unwrap_or("")
+                ));
+            }
+            let textured = (texture_mode == "Stretch")
+                .then_some(line_texture)
+                .flatten();
+            if line_texture.is_some() && textured.is_none() {
+                warnings.push(format!(
+                    "line {} texture mode {} is drawn as a flat colour",
+                    object.id, texture_mode
                 ));
             }
             let w0 = component.start_width.unwrap_or(0.1).max(0.001);
@@ -833,6 +909,8 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
                     continue;
                 }
                 let t = (travelled + segment * 0.5) / total;
+                let t0 = travelled / total;
+                let t1 = (travelled + segment) / total;
                 travelled += segment;
                 let width = w0 + (w1 - w0) * t;
                 let color = [
@@ -856,7 +934,10 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
                     center,
                     axis_x: [dir[0] * len * 0.5, dir[1] * len * 0.5],
                     axis_y: [-dir[1] * width * 0.5, dir[0] * width * 0.5],
-                    uv: white_uv,
+                    uv: textured.map_or(white_uv, |texture| {
+                        let [u0, v0, u1, v1] = texture.uv;
+                        [u0 + (u1 - u0) * t0, v0, u0 + (u1 - u0) * t1, v1]
+                    }),
                     color: [
                         srgb_to_linear(color[0]),
                         srgb_to_linear(color[1]),
@@ -934,6 +1015,64 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
     wallhole_records.sort_by_key(|item| (item.key, item.tie));
     below.sort_by_key(|item| (item.key, item.tie));
     above.sort_by_key(|item| (item.key, item.tie));
+
+    let records_by_id: HashMap<i64, &ObjectRecord> =
+        objects.iter().map(|object| (object.id, object)).collect();
+    let mut pick_objects: BTreeMap<u32, PickObject> = BTreeMap::new();
+    for item in below.iter().chain(above.iter()) {
+        let instance = &item.instance;
+        if instance.object_id == 0 {
+            continue;
+        }
+        let object_id = instance.object_id;
+        let Some(record) = records_by_id.get(&(object_id as i64)) else {
+            continue;
+        };
+        let type_id = instance.type_id;
+        let type_meta = types.get(type_id as usize);
+        let bounds = [
+            instance.center[0] - (instance.axis_x[0].abs() + instance.axis_y[0].abs()),
+            instance.center[1] - (instance.axis_x[1].abs() + instance.axis_y[1].abs()),
+            instance.center[0] + (instance.axis_x[0].abs() + instance.axis_y[0].abs()),
+            instance.center[1] + (instance.axis_x[1].abs() + instance.axis_y[1].abs()),
+        ];
+        let entry = pick_objects.entry(object_id).or_insert_with(|| PickObject {
+            id: object_id,
+            name: if record.name.is_empty() {
+                record.base_name.clone()
+            } else {
+                record.name.clone()
+            },
+            base_name: record.base_name.clone(),
+            group: type_meta.map_or_else(|| "other".to_owned(), |meta| meta.group.clone()),
+            type_key: type_meta.map_or_else(|| "other/unknown".to_owned(), |meta| meta.key.clone()),
+            type_id,
+            bounds,
+            key: item.key,
+            tie: item.tie,
+        });
+        entry.bounds[0] = entry.bounds[0].min(bounds[0]);
+        entry.bounds[1] = entry.bounds[1].min(bounds[1]);
+        entry.bounds[2] = entry.bounds[2].max(bounds[2]);
+        entry.bounds[3] = entry.bounds[3].max(bounds[3]);
+        entry.key = item.key;
+        entry.tie = item.tie;
+    }
+    let pick = Arc::new(PickIndex::build(
+        crate::pick::PickWorld {
+            width,
+            height,
+            half_width: half_w,
+            half_height: half_h,
+            chunk_size,
+            blocks: block_ids,
+            fluid,
+            block_names,
+            liquid_names,
+        },
+        pick_objects.into_values().collect(),
+    ));
+
     let backgrounds: Vec<Instance> = backgrounds.into_iter().map(|item| item.instance).collect();
     let below: Vec<Instance> = below.into_iter().map(|item| item.instance).collect();
     let above: Vec<Instance> = above.into_iter().map(|item| item.instance).collect();
@@ -995,6 +1134,9 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         })
         .unwrap_or_default();
 
+    warnings.sort();
+    warnings.dedup();
+
     let stats = SceneStats {
         block_instances,
         liquid_instances,
@@ -1035,6 +1177,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         types,
         objects: object_meta,
         observer_default_hidden,
+        pick,
         atlas_width: atlas.width,
         atlas_height: atlas.height,
         atlas_pixels: atlas.pixels,
@@ -1062,6 +1205,8 @@ struct ChunkBuilder {
     cx: i32,
     cy: i32,
     instances: Vec<Instance>,
+    liquid_below: Vec<Instance>,
+    liquid_above: Vec<Instance>,
     block_count: u32,
 }
 
@@ -1348,6 +1493,8 @@ struct PaletteFile {
 struct PaletteTile {
     #[serde(default)]
     asset: Option<String>,
+    #[serde(default)]
+    block_info: Value,
 }
 
 #[derive(Deserialize)]
@@ -1406,6 +1553,8 @@ struct LiquidsFile {
 
 #[derive(Deserialize)]
 struct Liquid {
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default)]
     swatch: Option<String>,
     #[serde(default)]
@@ -1476,6 +1625,8 @@ struct SpriteInfo {
 struct ObjectRecord {
     #[serde(default)]
     id: i64,
+    #[serde(default)]
+    name: String,
     #[serde(default)]
     parent: Option<i64>,
     #[serde(default)]
@@ -1715,6 +1866,10 @@ struct ExtraXform {
 /// Port of `FluidManager.SimulationStep`, run until nothing falls for a while.
 /// The game only simulates near the camera, so the export can still hold fluid that
 /// would fall or drain as soon as the player approached it.
+///
+/// The bottom-row drain (y <= 2) and groundwater/algae merge follow the private
+/// renderer's `liquids.py`, which documents itself as a SimulationStep port. The game
+/// source was not available to confirm those two extra rules independently.
 fn settle_fluid(mut fluid: Vec<u8>, solid: &[bool], width: u32, height: u32) -> Vec<u8> {
     let width = width as usize;
     let height = height as usize;
@@ -2142,11 +2297,18 @@ struct AtlasEntry {
     source_size: [u32; 2],
 }
 
+struct AtlasData {
+    atlas: Atlas,
+    sprites: HashMap<String, SpriteRef>,
+    lines: HashMap<String, SpriteRef>,
+}
+
 fn build_atlas(
     export: &Export,
     sprites: &BTreeMap<String, SpriteInfo>,
+    line_texture_keys: &BTreeSet<String>,
     warnings: &mut Vec<String>,
-) -> Result<(Atlas, HashMap<String, SpriteRef>), SceneError> {
+) -> Result<AtlasData, SceneError> {
     let mut images: BTreeMap<String, RgbaImage> = BTreeMap::new();
     let mut missing = 0usize;
     for info in sprites.values() {
@@ -2174,6 +2336,40 @@ fn build_atlas(
     }
     if missing > 0 {
         warnings.push(format!("{missing} sprite PNGs are missing"));
+    }
+
+    let textures: BTreeMap<String, TextureInfo> =
+        read_json(export, "textures.json").unwrap_or_default();
+    let mut line_sources: BTreeMap<String, String> = BTreeMap::new();
+    for key in line_texture_keys {
+        let Some(info) = textures.get(key) else {
+            warnings.push(format!("line texture {key} is missing from textures.json"));
+            continue;
+        };
+        let Some(path) = &info.png else {
+            warnings.push(format!("line texture {key} has no PNG"));
+            continue;
+        };
+        if let std::collections::btree_map::Entry::Vacant(entry) = images.entry(path.clone()) {
+            match export.read_file(path) {
+                Ok(bytes) => {
+                    let image =
+                        image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                            .map_err(|source| SceneError::Image {
+                                path: path.clone(),
+                                source,
+                            })?
+                            .to_rgba8();
+                    entry.insert(image);
+                }
+                Err(ExportError::MissingFile(_)) => {
+                    warnings.push(format!("line texture PNG {path} is missing"));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        line_sources.insert(key.clone(), path.clone());
     }
 
     let mut white = RgbaImage::new(1, 1);
@@ -2214,7 +2410,33 @@ fn build_atlas(
         );
     }
 
-    Ok((atlas, refs))
+    let mut line_refs = HashMap::new();
+    for (key, path) in line_sources {
+        let Some(entry) = atlas.entries.get(&path) else {
+            continue;
+        };
+        let Some(image) = images.get(&path) else {
+            continue;
+        };
+        line_refs.insert(
+            key,
+            SpriteRef {
+                uv: entry.uv,
+                source_size: entry.source_size,
+                rect: [0.0, 0.0, image.width() as f32, image.height() as f32],
+                base_rect: [0.0, 0.0, image.width() as f32, image.height() as f32],
+                png_rect: [0.0, 0.0, image.width() as f32, image.height() as f32],
+                offset: [0.0, 0.0],
+                pivot: [0.0, 0.0],
+                ppu: 8.0,
+            },
+        );
+    }
+    Ok(AtlasData {
+        atlas,
+        sprites: refs,
+        lines: line_refs,
+    })
 }
 
 fn pack_atlas(images: &BTreeMap<String, RgbaImage>) -> Result<Atlas, SceneError> {

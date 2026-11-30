@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,6 +25,7 @@ enum Source {
 pub struct ExportArchive {
     source: Source,
     sizes: BTreeMap<String, u64>,
+    files: RefCell<BTreeMap<String, Vec<u8>>>,
 }
 
 impl ExportArchive {
@@ -54,6 +56,7 @@ impl ExportArchive {
         Ok(Self {
             source: Source::Zip(bytes.to_vec()),
             sizes,
+            files: RefCell::new(BTreeMap::new()),
         })
     }
 
@@ -68,6 +71,7 @@ impl ExportArchive {
         Ok(Self {
             source: Source::Directory(root),
             sizes: BTreeMap::new(),
+            files: RefCell::new(BTreeMap::new()),
         })
     }
 
@@ -91,6 +95,20 @@ impl ExportArchive {
     }
 
     pub fn read(&self, path: &str) -> Result<Vec<u8>, ExportError> {
+        if path.ends_with(".png") {
+            return self.read_uncached(path);
+        }
+        if let Some(cached) = self.files.borrow().get(path) {
+            return Ok(cached.clone());
+        }
+        let data = self.read_uncached(path)?;
+        self.files
+            .borrow_mut()
+            .insert(path.to_owned(), data.clone());
+        Ok(data)
+    }
+
+    fn read_uncached(&self, path: &str) -> Result<Vec<u8>, ExportError> {
         check_relative_path(path)?;
         match &self.source {
             Source::Zip(bytes) => {

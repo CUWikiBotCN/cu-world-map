@@ -246,6 +246,13 @@ impl MapViewer {
         self.camera.clamp_center(self.half_width, self.half_height);
     }
 
+    /// Return the block, liquid and topmost objects under a canvas pixel.
+    pub fn pick(&self, x: f32, y: f32) -> Result<JsValue, JsValue> {
+        let world = self.camera.screen_to_world([x, y]);
+        let result = self.renderer.pick(world[0], world[1], &self.settings);
+        serde_wasm_bindgen::to_value(&result).map_err(to_js)
+    }
+
     pub fn zoom(&mut self, factor: f32) {
         let x = self.camera.viewport[0] * 0.5;
         let y = self.camera.viewport[1] * 0.5;
