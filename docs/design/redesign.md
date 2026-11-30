@@ -184,6 +184,14 @@
 | 文件名 | 只读 | `cu-layer-{N}-{view|full}@{scale}x.png` |
 | `导出` | 按钮 | 生成 PNG；大图显示进度 |
 
+整层导出的后处理规则：
+
+- `当前视野`：完整应用当前 `ViewSettings`，包括泛光、调色、色阶和亮度，和屏幕画面一致。
+- `整层`：保留光照和体积光，应用逐像素的调色、色阶、亮度（如果开启），但**不应用泛光**。泛光是屏幕空间效果，分块渲染会在块边界断裂；为了不出现接缝，整层导出不画泛光。
+- 对话框在选“整层”时显示说明：`整层导出不包含泛光；泛光是屏幕效果，分块会在接缝处断裂。` 如果 `post.bloom` 关闭，这句话显示为灰色或省略。
+- 分块导出时每块保留 1 px 重叠/边缘钳制，避免精灵采样在块边界出现缝；逐像素后处理可以在块内独立执行。
+- 如果以后要在整层导出里包含泛光，只能整张单次渲染，并受 GPU 最大纹理尺寸和内存限制；本次不做。
+
 整层导出受 GPU 最大纹理尺寸和内存限制：超过 `max_texture_dimension_2d` 或预计 RGBA 超过 512 MiB 的倍率禁用；必要时分块渲染再拼接。面板永远不进入导出图。
 
 状态条：
@@ -269,7 +277,7 @@
 
 ### 4.2 规则表
 
-规则按顺序匹配，先匹配先生效。组 key 用稳定的英文标识，显示名由 `src/lib/strings/zh.ts` 提供；类型 key 用规范化后的 `base_name`（去掉末尾 ` (数字)`），原始名字保留在悬停说明里。
+规则按顺序匹配，先匹配先生效。匹配前先规范化 `base_name`：去掉末尾的 ` (数字)`（例如 `medcrate (1)` → `medcrate`），规则和类型 key 都使用规范化名；原始名字保留在悬停说明里。组 key 用稳定的英文标识，显示名由 `src/lib/strings/zh.ts` 提供。
 
 | 顺序 | 分组 | 匹配 | 说明 |
 |---:|---|---|---|
@@ -284,7 +292,7 @@
 | 8 | 晶体与矿物 | `CrystalBehaviour`；`base_name` 含 `crystal` 或属于 `SoothingCrystal`、`OxygenCrystal`、`BloodCrystal`、`CoreCrystal`、`TurbulentCrystal`、`DigestionCrystal`、`EmissiveCrystal`、`ReliefCrystal` | 第 7 层有 2,232 个晶体；不单列会让“其他”失去意义 |
 | 9 | 设施 | `Heater`、`DrillPod`、`LampScript`、`JumpPadScript`、`Climbable`、`GeyserScript`、`OilPipeScript`、`BatteryRecharger`、`ScrapEaterScript`、`BioTerminalScript`、`Talker`、`Lifepod*`；`base_name` 为 `geyser`、`lavageyser`、`reinforceddoor`、`shuttledoor`、`defibrack`、`lifepod*` | 梯子、门、加热器、钻舱、跳板、生命舱和交互终端 |
 | 10 | 陷阱与危险 | `SpikeStabberScript`、`GrabberPlant`、`BearTrap`、`FanTrap`、`MineScript`、`GunmineScript`、`TurretScript`、`CeilingTurret`、`SawbladeScript`、`PistonScript`、`BarbedFence`、`StalactiteDropper`、`CactusScript`、`BloodSuckerScript`、`PusSackScript`、`LaserDroneScript`；`base_name` 为 `mushroomdropper`、`skullcrusher`、`coldpuff`、`soundcannon`、`coil` 等 | 伤害来源优先于植物/设施；`GrabberPlant`、`CactusScript` 虽然名字像植物，仍进危险 |
-| 11 | 植物 | `LeadbushScript`；`base_name` 列表：`glowplant`、`wallflower`、`drybush`、`crimsonbush`、`stoneplant`、`brownshroom`、`mushlight`、`ceilingrye`、`mushroomtree`、`crimsontree`、`geotree`、`bananaplant`、`hydreed`、`sandrose`、`bouncecap`、`spicevine*`、`fungalibungali`、`glowshroom`、`mushroomplatform`、`browncap`、`pop`、`pussack` 等 | `sandvine*`、`mushroomrope*`、`heatfern`、`spicevine*`、`veinloop` 已由第 1 条覆盖 |
+| 11 | 植物 | `LeadbushScript`；`base_name` 列表：`glowplant`、`wallflower`、`drybush`、`crimsonbush`、`stoneplant`、`brownshroom`、`mushlight`、`ceilingrye`、`mushroomtree`、`crimsontree`、`geotree`、`bananaplant`、`hydreed`、`sandrose`、`bouncecap`、`spicevine*`、`fungalibungali`、`glowshroom`、`mushroomplatform` 等 | `sandvine*`、`mushroomrope*`、`heatfern`、`spicevine*`、`veinloop` 已由第 1 条覆盖；`browncap` 有 `Item`，归物品；`pussack` 有 `PusSackScript`，归危险 |
 | 12 | 背景墙 | `category == terrain`，`ChunkBack` 和 `chunks.json` 的背景 | 与物块地形分开；第 8 层有两层背景，按对象绘制 |
 | 13 | 场景装饰 | 剩余 `BuildingEntity` 和 `category == scene` 的背景/岩石/结构零件 | 石笋、沙丘、大理石背景、结构零件等；默认开启，可整组关闭 |
 | 14 | 其他 | 剩余有可见内容的根对象 | 统计里只有第 0 层 `ShuttleStarter` 和第 9 层 `DOSPAWN` 两个 |
@@ -295,6 +303,7 @@
 - 观察者（`Observer`）不靠分组开关，按 `observer` 设置处理；它的子树和灯一起隐藏。
 - 纯文字（`TMP_Text`、`TextMeshProUGUI`）不进分组，当前不绘制；以后要画名牌时再单独设计。
 - `BuildingEntity` 不作为匹配条件，因为几乎每个世界对象都有它；它是“剩余 → 场景装饰”的兜底依据。
+- `browncap` 有 `Item`，是物品；`pussack` 有 `PusSackScript`，是危险；两者都不在植物列表。`heatfern` 有 `Heater`，但由第 1 条显式归植物。
 - 类型显示名需要一张中文表；未命名的类型先显示 `base_name`，并在“数据 → 未命名类型”里列出，供后续补全。
 
 ### 4.3 分组统计
@@ -341,6 +350,7 @@
 
 - 第 3、7、8、9、10 层的“生物”为 0，因为这几层没有 `SpiderHandler` 类敌人；`LaserDroneScript` 被归进“陷阱与危险”，不是“生物”。如果不希望这样，阶段 2 可以把它移到生物，代价是危险组少 35 个。
 - “设施”包含生命舱的独立部件（加热器、淋浴、泵、按钮），所以数量比“设施个数”大；展开到类型后可以分别关闭。
+- `browncap` 有 `Item`，按物品计数；`pussack` 有 `PusSackScript`，按危险计数；两者不在植物统计里。
 - “场景装饰”在第 2、8 层很大，主要是沙丘/大理石背景/热区岩石；默认开启，视觉上接近游戏原图。
 
 ### 4.5 分组交互
@@ -585,8 +595,8 @@ Rust 定义（serde），TS 类型由它生成。字段名用 camelCase；所有
 
 1. 背景/底色
 2. 区块背景
-3. 物块之下的对象
-4. 墙洞天空
+3. 墙洞天空
+4. 物块之下的对象
 5. 物块之下的液体（按排序值分组）
 6. 地形物块
 7. 物块之上的液体（按排序值分组）
@@ -669,6 +679,7 @@ src/lib/strings/zh.ts
 - 金样图测试：合成导出 + headless 渲染，覆盖光照、调色、泛光、液体、线条、过滤；允许小误差；图提交到仓库（合成数据，不含游戏素材）。
 - 真实导出只在本地和私有渲染器参考图对比，结果写回报，不提交图片。
 - 单元测试：分组规则（优先级、继承、solo）、`ViewSettings` 两端一致、拾取、`inactive_by`、液体排序、液体沉降规则、线贴图模式。
+- 保存图片：当前视野与屏幕一致；整层分块拼接无接缝、不含泛光、逐像素后处理正确；不可行倍率禁用并给出原因。
 - CI：`cargo test`、`cargo clippy --workspace --all-targets -- -D warnings`、`pnpm test`、`pnpm check`、`pnpm lint`、构建。
 - `.gitattributes` 统一 LF，修正现有 CRLF 文件。
 
@@ -681,7 +692,7 @@ src/lib/strings/zh.ts
 5. **EPDA 归“笔记与文字”，可携带容器归“物品”**。两者都有 `Item` 组件；规则顺序决定归属。设计把 `EPdaScript` 放在 `Item` 前，把 `Container` 放在 `Item` 后。这样 `epda` 是笔记，工具箱是物品。
 6. **暗部提亮滑块范围 0–100% 对应环境光 +0–1.0，游戏 fullbright 在 70%**。任务说明只写“标出 +0.7”；为了让滑块能比 fullbright 更亮一点，上限设为 +1.0，刻度在 0.7。若希望上限就是 +0.7，可改为 0–70%。
 7. **玩家名默认匿名**。`format.md` 建议消费者提供 `Player N` 选项；设计默认显示 `Player N`，在联机页提供“显示玩家名”开关并提示可能含个人信息。
-8. **保存图片的整层倍率受限**。整层 1× 是 8192×8192；2× 是 16384×16384，4× 超出常见 GPU 纹理上限。设计按 `max_texture_dimension_2d` 和 512 MiB RGBA 预算禁用不可行倍率；当前视野可到 4×。
+8. **保存图片的整层倍率受限，整层不含泛光**。整层 1× 是 8192×8192；2× 是 16384×16384，4× 超出常见 GPU 纹理上限。设计按 `max_texture_dimension_2d` 和 512 MiB RGBA 预算禁用不可行倍率；当前视野可到 4×。整层分块导出保留光照和逐像素后处理，但不画泛光，避免块边界接缝；对话框会明确说明。
 9. **“其他”只统计有可见内容的根对象**。纯文字、粒子、UI、全屏覆盖层不算分组；它们进“数据 → 跳过”。这样“其他”不会因为 `WatchText` 之类的对象膨胀。
 10. **中文类型名是查看器说明名**。任务说明要求类型显示名用中文；设计为所有已归类类型提供中文说明名，但无法确认的专有名词保留英文并标“待译”，不冒充游戏官方译名。原始 `base_name` 始终在悬停说明里。
 11. **阶段 0 不产出界面截图**。本阶段只有设计稿和本地统计；截图在阶段 2 实现后补。
@@ -693,6 +704,6 @@ src/lib/strings/zh.ts
 3. “其他玩家”默认显示，但名字默认匿名（`Player N`），是否同意？
 4. 暗部提亮上限 +1.0、游戏 fullbright 刻度在 70%，是否同意？还是上限就设 +0.7？
 5. 全亮预设默认关闭后处理，是否同意？
-6. 整层导出默认只开放 1×（8192²），2× 仅在 GPU 支持和内存预算内开放，是否同意？
+6. 整层导出默认只开放 1×（8192²），2× 仅在 GPU 支持和内存预算内开放；整层导出不包含泛光，是否同意？
 
 确认后进入阶段 1：架构、渲染正确性修正和测试；界面暂时沿用旧布局。
