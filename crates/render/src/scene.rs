@@ -3069,5 +3069,20 @@ mod tests {
         assert!(scene.wwmr.is_none());
         assert!(!scene.below.is_empty());
         assert!(!scene.above.is_empty());
+        assert_eq!(scene.stats.group_counts.get("players"), Some(&1));
+        assert_eq!(scene.stats.group_counts.get("items"), Some(&1));
+        assert_eq!(scene.stats.group_counts.get("background"), Some(&4));
+        assert!(scene.stats.type_counts.contains_key("background/chunk"));
+        assert!(scene.stats.type_counts.contains_key("players/experiment"));
+        assert!(scene.stats.type_counts.keys().all(|key| key.contains('/')));
+    }
+
+    #[test]
+    fn settling_keeps_bottom_fluid() {
+        let mut fluid = vec![0u8; 36];
+        fluid[2 * 6 + 1] = 1;
+        let settled = settle_fluid(fluid, &[false; 36], 6, 6);
+        assert_eq!(settled[2 * 6], 1);
+        assert_eq!(settled[2 * 6 + 1], 0);
     }
 }
