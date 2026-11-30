@@ -277,7 +277,7 @@
 
 ### 4.2 规则表
 
-规则按顺序匹配，先匹配先生效。匹配前先规范化 `base_name`：去掉末尾的 ` (数字)`（例如 `medcrate (1)` → `medcrate`），规则和类型 key 都使用规范化名；原始名字保留在悬停说明里。组 key 用稳定的英文标识，显示名由 `src/lib/strings/zh.ts` 提供。
+规则按顺序匹配，先匹配先生效。匹配前先规范化 `base_name`：去掉末尾的 ` (数字)`（例如 `medcrate (1)` → `medcrate`），规则和类型 key 都使用规范化名；原始名字保留在悬停说明里。组 key 用稳定的英文标识，显示名由 `src/lib/strings/zh.ts` 提供。分类规则不写在 Rust/TS 代码里，放在 `public/config/object-groups.json`，见 4.7。
 
 | 顺序 | 分组 | 匹配 | 说明 |
 |---:|---|---|---|
@@ -371,6 +371,46 @@
 - 规则表里没有覆盖的 `base_name` 会进“场景装饰”或“其他”；阶段 2 用第 11 轮 11 层数据跑覆盖率测试，要求“其他”每层 ≤ 20 个根对象，否则补规则。
 - 组规则的匹配在 Rust 端做，保证 GPU 类型编号和界面一致；显示名在 TS 字符串文件里，测试检查每个组 key 都有中文名。
 
+### 4.7 分组配置（JSON，不写死在代码里）
+
+分类规则放在 `public/config/object-groups.json`。同一个文件有两个用途：
+
+- 浏览器启动时 `fetch` 它，把文本传给 wasm；修改后刷新页面即可生效，不需要重新编译 wasm。
+- Rust 用 `include_str!` 嵌入同一份文件，供 headless 测试、命令行示例和配置加载失败时的离线回退。
+
+结构示例（只列几组，完整文件在阶段 1 提交）：
+
+```json
+{
+  "version": 1,
+  "groups": [
+    { "id": "players", "order": 10 },
+    { "id": "creatures", "order": 20 },
+    { "id": "plants", "order": 120 },
+    { "id": "scenery", "order": 130 }
+  ],
+  "rules": [
+    { "group": "players", "when": { "player": true } },
+    { "group": "plants", "when": { "names": ["sandvinehook", "sandvinerope", "heatfern"] } },
+    { "group": "creatures", "when": { "components": ["SpiderHandler", "SpiderHandlerTBE", "Body"] } },
+    { "group": "items", "when": { "components": ["Item"] } },
+    { "group": "background", "when": { "category": ["terrain"] } },
+    { "group": "scenery", "when": { "fallback": true } }
+  ]
+}
+```
+
+约定：
+
+- `version` 目前是 1；不兼容的字段变化升版本。
+- `groups[].id` 稳定；`order` 控制显示顺序；中文名不写进 JSON，放在 `strings/zh.ts`，测试保证每个组都有名字。
+- `rules` 数组顺序就是匹配优先级；第一条命中的规则生效。
+- `when` 里的条件全部满足（AND）；数组内部是“任一”（OR）。
+- `when.player: true` 匹配玩家对象；`when.category` 匹配导出分类；`when.components` 匹配组件类型；`when.names` 匹配规范化后的 `base_name`；`when.namePrefixes` 匹配前缀；`when.fallback: true` 只能放在最后一条，兜底。
+- 规则和组都拒绝未知字段，避免拼错后静默失效；解析错误显示文件名、规则序号和字段路径，地图不打开，直到配置修好。
+- 类型中文名也在 `strings/zh.ts`；如果以后希望名字也可视化编辑，再拆 `public/config/type-labels.json`，本次不做。
+- 仓库里另加 `config/object-groups.schema.json` 供编辑器校验（不参与运行时）；`cargo test` 用同一份 JSON 检查规则覆盖率和“其他 ≤ 20/层”。
+
 ## 5. ViewSettings
 
 ### 5.1 字段
@@ -406,7 +446,7 @@ Rust 定义（serde），TS 类型由它生成。字段名用 camelCase；所有
 | `background.color` | `[u8; 3]` | 导出背景色 | 高级颜色选择 | 仅在 `followExport=false` 时使用 |
 | `minification` | `"smooth" \| "pixel"` | `smooth` | 高级分段 | 缩小时的过滤方式；放大始终最近点 |
 | `syncOverlay` | `bool` | `false` | 检查器“联机与模组” | 同步可信区域叠加层 |
-| `showPlayerNames` | `bool` | `false` | 检查器“联机与模组” | 默认显示 `Player N` |
+| `showPlayerNames` | `bool` | `true` | 检查器“联机与模组” | 默认显示真名；可切换匿名。`localStorage` 不可用时默认 `false` |
 
 `localStorage` 包装对象另有 `version` 用于迁移；`ViewSettings` 本身不重复存版本。以后加“高亮某种方块”时只新增 `highlightBlock: Option<u16>` 和一个新图层，不改其他图层。
 
@@ -515,7 +555,7 @@ Rust 定义（serde），TS 类型由它生成。字段名用 camelCase；所有
 联机：
 
 - 身份：`主机` / `客户端` / `专用服务器` / `离线（Together 已启用）`；Together 版本；是否匿名。
-- 玩家表：编号、名称（默认 `Player N`，可切换真实名字）、本地/主机徽标、角色类型、坐标、存活；点一行在地图上定位。
+- 玩家表：编号、名称（默认显示真名；设置能持久化时保持这个默认；可切换 `Player N`）、本地/主机徽标、角色类型、坐标、存活；点一行在地图上定位。切换到匿名时提示“导出可能含他人名字，分享截图前请确认”。
 - 计数：玩家数、`chunk_sleep_objects`、`net_synced_objects`、`lookups_missing`。
 - 说明：`Together 为性能关掉了 N 个远处对象；查看器默认按游戏状态显示。`
 
@@ -691,19 +731,23 @@ src/lib/strings/zh.ts
 4. **“光源”不作为计数组**。任务说明把它列在分组表里；但灯属于对象，单独计数会重复。设计改为：灯跟随所属对象的组，另设总开关；分组数量不包含灯。这样“关掉玩家，玩家的灯也关掉”才成立。
 5. **EPDA 归“笔记与文字”，可携带容器归“物品”**。两者都有 `Item` 组件；规则顺序决定归属。设计把 `EPdaScript` 放在 `Item` 前，把 `Container` 放在 `Item` 后。这样 `epda` 是笔记，工具箱是物品。
 6. **暗部提亮滑块范围 0–100% 对应环境光 +0–1.0，游戏 fullbright 在 70%**。任务说明只写“标出 +0.7”；为了让滑块能比 fullbright 更亮一点，上限设为 +1.0，刻度在 0.7。若希望上限就是 +0.7，可改为 0–70%。
-7. **玩家名默认匿名**。`format.md` 建议消费者提供 `Player N` 选项；设计默认显示 `Player N`，在联机页提供“显示玩家名”开关并提示可能含个人信息。
+7. **玩家名默认显示真名（可持久化时）**。`format.md` 建议消费者提供 `Player N` 选项；设计保留匿名开关，但默认显示真名，因为设置会保存在浏览器里，用户的选择能延续。`localStorage` 不可用时默认匿名，避免一次性的选择被误认为已保存。截图分享前提示可切换匿名。
 8. **保存图片的整层倍率受限，整层不含泛光**。整层 1× 是 8192×8192；2× 是 16384×16384，4× 超出常见 GPU 纹理上限。设计按 `max_texture_dimension_2d` 和 512 MiB RGBA 预算禁用不可行倍率；当前视野可到 4×。整层分块导出保留光照和逐像素后处理，但不画泛光，避免块边界接缝；对话框会明确说明。
 9. **“其他”只统计有可见内容的根对象**。纯文字、粒子、UI、全屏覆盖层不算分组；它们进“数据 → 跳过”。这样“其他”不会因为 `WatchText` 之类的对象膨胀。
 10. **中文类型名是查看器说明名**。任务说明要求类型显示名用中文；设计为所有已归类类型提供中文说明名，但无法确认的专有名词保留英文并标“待译”，不冒充游戏官方译名。原始 `base_name` 始终在悬停说明里。
 11. **阶段 0 不产出界面截图**。本阶段只有设计稿和本地统计；截图在阶段 2 实现后补。
 
-## 12. 需要确认的事
+## 12. 已确认的决定（2026-11-30）
 
-1. 新增“晶体与矿物”“场景装饰”两组，是否同意？
-2. 可攀爬植物（沙藤、蘑菇绳）归“植物”而不是“设施”，是否同意？
-3. “其他玩家”默认显示，但名字默认匿名（`Player N`），是否同意？
-4. 暗部提亮上限 +1.0、游戏 fullbright 刻度在 70%，是否同意？还是上限就设 +0.7？
-5. 全亮预设默认关闭后处理，是否同意？
-6. 整层导出默认只开放 1×（8192²），2× 仅在 GPU 支持和内存预算内开放；整层导出不包含泛光，是否同意？
+用户确认：
 
-确认后进入阶段 1：架构、渲染正确性修正和测试；界面暂时沿用旧布局。
+1. 新增“晶体与矿物”“场景装饰”两组：同意。
+2. 可攀爬植物归“植物”而不是“设施”：同意。
+3. 其他玩家默认显示；名称默认显示真名，前提是设置能保存到浏览器。`localStorage` 不可用时默认匿名（`Player N`），避免一次性的选择被误认为已保存。
+4. 暗部提亮上限 +1.0，游戏 `fullbright` 刻度在 70%：同意。
+5. 全亮预设默认关闭后处理：同意。
+6. 整层导出默认只开放 1×；整层导出不含泛光：同意。
+
+另外确认：分类规则不能写死在代码里，放在 `public/config/object-groups.json`，见 4.7；修改后刷新页面生效，不需要重新编译 wasm。
+
+下一步进入阶段 1：架构、渲染正确性修正和测试；界面暂时沿用旧布局。
