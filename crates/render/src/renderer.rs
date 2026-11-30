@@ -53,7 +53,7 @@ pub struct Renderer {
     grading_size: f32,
     grading_exposure: f32,
     post_enabled: bool,
-    shadow_lift: f32,
+    ambient_base: wgpu::Color,
     show_backgrounds: bool,
     show_liquids: bool,
     category_mask: u32,
@@ -167,8 +167,6 @@ struct PostUniforms {
     brightness: f32,
     exposure: f32,
     lut_size: f32,
-    lift: f32,
-    _padding: [f32; 3],
 }
 
 #[repr(C)]
@@ -1487,7 +1485,7 @@ impl Renderer {
             grading_size,
             grading_exposure,
             post_enabled: true,
-            shadow_lift: 0.0,
+            ambient_base: ambient,
             show_backgrounds: true,
             show_liquids: true,
             category_mask: 0b111,
@@ -1557,8 +1555,18 @@ impl Renderer {
         self.post_enabled = enabled;
     }
 
-    pub fn set_shadow_lift(&mut self, enabled: bool) {
-        self.shadow_lift = if enabled { 0.6 } else { 0.0 };
+    /// The game's `fullbright` command adds 0.7 to the global ambient light.
+    pub fn set_fullbright(&mut self, enabled: bool) {
+        self.ambient = if enabled {
+            wgpu::Color {
+                r: (self.ambient_base.r + 0.7).min(1.0),
+                g: (self.ambient_base.g + 0.7).min(1.0),
+                b: (self.ambient_base.b + 0.7).min(1.0),
+                a: 1.0,
+            }
+        } else {
+            self.ambient_base
+        };
     }
 
     pub fn set_layers(
@@ -1723,12 +1731,6 @@ impl Renderer {
                 } else {
                     0.0
                 },
-                lift: if self.post_enabled {
-                    self.shadow_lift
-                } else {
-                    0.0
-                },
-                _padding: [0.0; 3],
             }),
         );
         // Single-scale approximation: the exported intensity is tuned for the

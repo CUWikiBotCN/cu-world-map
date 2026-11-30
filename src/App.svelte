@@ -18,7 +18,7 @@ let liquidsOn = $state(true)
 let worldOn = $state(true)
 let playerOn = $state(true)
 let sceneOn = $state(true)
-let liftOn = $state(false)
+let fullbrightOn = $state(false)
 let stats = $state<ViewerStats | null>(null)
 let dragging = $state(false)
 let fileInput: HTMLInputElement
@@ -163,9 +163,9 @@ async function startViewer(handle: CuExport) {
     worldOn = true
     playerOn = true
     sceneOn = true
-    liftOn = false
+    fullbrightOn = false
     viewer.setLayers(true, true, true, true, true)
-    viewer.setShadowLift(false)
+    viewer.setFullbright(false)
     viewer.focusCamera()
     resizeObserver = new ResizeObserver(onResize)
     resizeObserver.observe(host)
@@ -333,9 +333,9 @@ function toggleScene() {
   applyLayers()
 }
 
-function toggleLift() {
-  liftOn = !liftOn
-  viewer?.setShadowLift(liftOn)
+function toggleFullbright() {
+  fullbrightOn = !fullbrightOn
+  viewer?.setFullbright(fullbrightOn)
   dirty = true
 }
 
@@ -443,7 +443,7 @@ function layerKind(s: ExportSummary): string {
             <button type="button" onclick={fit}>整层</button>
             {#if stats?.lighting_available}
               <button type="button" onclick={toggleLighting}>
-                {stats.lighting_enabled ? '全亮' : '光照'}
+                {stats.lighting_enabled ? '无光照' : '光照'}
               </button>
             {/if}
             <button type="button" onclick={openPicker}>换文件</button>
@@ -485,9 +485,15 @@ function layerKind(s: ExportSummary): string {
             onclick={toggleScene}>场景</button
           >
           <span class="divider"></span>
-          <button type="button" class:on={liftOn} aria-pressed={liftOn} onclick={toggleLift}>
-            提亮
-          </button>
+          {#if stats?.lighting_available}
+            <button
+              type="button"
+              class:on={fullbrightOn}
+              aria-pressed={fullbrightOn}
+              title="游戏 fullbright：环境光 +0.7，点光源保留"
+              onclick={toggleFullbright}>提亮</button
+            >
+          {/if}
           <button type="button" onclick={savePng}>存图</button>
         </div>
         <div class="map-hud">
@@ -497,7 +503,7 @@ function layerKind(s: ExportSummary): string {
             <span>{formatCount(stats.scene.block_instances)} 物块</span>
             <span>wasm {formatBytes(stats.wasm_memory_bytes)}</span>
             {#if stats.lighting_available}
-              <span>{stats.lighting_enabled ? '光照' : '全亮'}</span>
+              <span>{stats.lighting_enabled ? '光照' : '无光照'}</span>
             {/if}
           {:else}
             <span>准备地图…</span>

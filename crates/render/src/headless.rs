@@ -47,6 +47,10 @@ impl HeadlessRenderer {
         self.renderer.set_lighting(enabled);
     }
 
+    pub fn set_fullbright(&mut self, enabled: bool) {
+        self.renderer.set_fullbright(enabled);
+    }
+
     pub fn set_post_enabled(&mut self, enabled: bool) {
         self.renderer.set_post_enabled(enabled);
     }

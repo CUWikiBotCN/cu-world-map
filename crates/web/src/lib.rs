@@ -237,9 +237,9 @@ impl MapViewer {
         self.renderer.set_lighting(enabled);
     }
 
-    #[wasm_bindgen(js_name = setShadowLift)]
-    pub fn set_shadow_lift(&mut self, enabled: bool) {
-        self.renderer.set_shadow_lift(enabled);
+    #[wasm_bindgen(js_name = setFullbright)]
+    pub fn set_fullbright(&mut self, enabled: bool) {
+        self.renderer.set_fullbright(enabled);
     }
 
     #[wasm_bindgen(js_name = setLayers)]

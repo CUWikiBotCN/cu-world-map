@@ -3,7 +3,6 @@ struct PostUniforms {
     brightness: f32,
     exposure: f32,
     lut_size: f32,
-    lift: f32,
 };
 
 @group(0) @binding(0) var<uniform> post: PostUniforms;
@@ -49,9 +48,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let exposed = clamp(color * post.exposure, vec3<f32>(0.0), vec3<f32>(1.0));
         let coordinate = (exposed * (post.lut_size - 1.0) + vec3<f32>(0.5)) / post.lut_size;
         color = textureSample(lut_texture, lut_sampler, coordinate).rgb;
-    }
-    if (post.lift > 0.0) {
-        color = pow(max(color, vec3<f32>(0.0)), vec3<f32>(1.0 / (1.0 + post.lift)));
     }
     if (post.steps < 0.5) {
         return vec4<f32>(color, 1.0);
