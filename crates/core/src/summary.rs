@@ -1,14 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 
 use crate::archive::ExportArchive;
+use crate::document::{Document, DocumentError, SummaryInputs};
 use crate::error::ExportError;
-use crate::model::{
-    CameraState, Exporter, GameInfo, Layer, Manifest, RenderState, World, WorldSize,
-};
+use crate::model::{CameraState, Exporter, GameInfo, Layer, RenderState, WorldSize};
 
 /// Metadata shown by the viewer before any pixel is drawn.
 #[derive(Debug, Clone, Serialize)]
@@ -67,9 +64,11 @@ pub struct RenderSummary {
 
 pub(crate) fn build_summary(
     archive: &ExportArchive,
-    manifest: &Manifest,
-    world: &World,
+    document: &Document,
+    inputs: &SummaryInputs,
 ) -> ExportSummary {
+    let manifest = &document.manifest;
+    let world = &document.world;
     let mut warnings = manifest.warnings.clone();
     let mut counts = Counts {
         chunk_width: world.size.chunk_width,
@@ -79,8 +78,8 @@ pub(crate) fn build_summary(
 
     let expected_cells = u64::from(world.size.width) * u64::from(world.size.height);
 
-    if let Some(chunks) = read_json::<ChunksFile>(archive, "chunks.json", true, &mut warnings) {
-        counts.chunks = chunks.chunks.len();
+    if let Some(chunks) = entry(&inputs.chunks, "chunks.json", true, &mut warnings) {
+        counts.chunks = chunks.chunks;
         if chunks.chunk_width != world.size.chunk_width
             || chunks.chunk_height != world.size.chunk_height
         {
@@ -132,54 +131,44 @@ pub(crate) fn build_summary(
             xform.len()
         ));
     }
-    counts.xform_extra = count_jsonl(archive, "tile_xform_extra.jsonl", true, &mut warnings);
+    counts.xform_extra = count(
+        &inputs.extra_xforms,
+        "tile_xform_extra.jsonl",
+        true,
+        &mut warnings,
+    );
 
-    if let Some(palette) = read_json::<PaletteFile>(archive, "palette.json", true, &mut warnings) {
-        counts.palette_tiles = palette.tiles.len();
-        counts.tile_assets = palette.tile_assets.len();
+    if let Some(palette) = entry(&inputs.palette, "palette.json", true, &mut warnings) {
+        counts.palette_tiles = palette.tiles;
+        counts.tile_assets = palette.tile_assets;
     }
-    if let Some(liquids) = read_json::<LiquidsFile>(archive, "liquids.json", true, &mut warnings) {
-        counts.liquids = liquids.liquids.len();
-    }
+    counts.liquids = count(&inputs.liquids, "liquids.json", true, &mut warnings);
 
-    let sprites =
-        read_json::<BTreeMap<String, SpriteEntry>>(archive, "sprites.json", true, &mut warnings);
-    if let Some(sprites) = &sprites {
-        counts.sprites = sprites.len();
-        let pngs: BTreeSet<&str> = sprites
-            .values()
-            .filter_map(|sprite| sprite.png.as_deref())
-            .collect();
-        counts.sprite_pngs = pngs.iter().filter(|path| archive.contains(path)).count();
-        let missing = pngs.len() - counts.sprite_pngs;
-        if missing > 0 {
+    if let Some(sprites) = entry(&inputs.sprites, "sprites.json", true, &mut warnings) {
+        counts.sprites = sprites.sprites;
+        counts.sprite_pngs = sprites.pngs;
+        if sprites.missing_pngs > 0 {
             warnings.push(format!(
-                "{missing} sprite PNGs listed in sprites.json are missing"
+                "{} sprite PNGs listed in sprites.json are missing",
+                sprites.missing_pngs
             ));
         }
     }
 
-    if let Some(materials) =
-        read_json::<BTreeMap<String, Value>>(archive, "materials.json", true, &mut warnings)
-    {
+    if let Some(materials) = entry(&document.materials, "materials.json", true, &mut warnings) {
         counts.materials = materials.len();
     }
 
-    if let Some(textures) =
-        read_json::<BTreeMap<String, Value>>(archive, "textures.json", false, &mut warnings)
-    {
-        counts.textures = textures.len();
-    }
-
-    counts.objects = count_jsonl(archive, "objects.jsonl", true, &mut warnings);
-    counts.tilemaps = count_jsonl(archive, "tilemaps.jsonl", true, &mut warnings);
-    counts.placements = count_jsonl(archive, "placements.jsonl", true, &mut warnings);
-
-    if let Some(damage) =
-        read_json::<Vec<Value>>(archive, "overlays/block_damage.json", true, &mut warnings)
-    {
-        counts.block_damage = damage.len();
-    }
+    counts.textures = count(&inputs.textures, "textures.json", false, &mut warnings);
+    counts.objects = count(&inputs.objects, "objects.jsonl", true, &mut warnings);
+    counts.tilemaps = count(&inputs.tilemaps, "tilemaps.jsonl", true, &mut warnings);
+    counts.placements = count(&inputs.placements, "placements.jsonl", true, &mut warnings);
+    counts.block_damage = count(
+        &inputs.block_damage,
+        "overlays/block_damage.json",
+        true,
+        &mut warnings,
+    );
 
     let mut file_summary = FileSummary {
         count: manifest.files.len(),
@@ -262,31 +251,34 @@ fn summarize_render(render: Option<&RenderState>) -> RenderSummary {
     summary
 }
 
-fn read_json<T: DeserializeOwned>(
-    archive: &ExportArchive,
+fn entry<'a, T>(
+    result: &'a Result<T, DocumentError>,
     path: &str,
     required: bool,
     warnings: &mut Vec<String>,
-) -> Option<T> {
-    match archive.read(path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(value) => Some(value),
-            Err(source) => {
-                warnings.push(format!("invalid JSON in {path}: {source}"));
-                None
-            }
-        },
-        Err(ExportError::MissingFile(_)) => {
-            if required {
-                warnings.push(format!("missing required file: {path}"));
-            }
+) -> Option<&'a T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(DocumentError::Read(error)) => {
+            warn_read(path, required, error, warnings);
             None
         }
         Err(error) => {
-            warnings.push(format!("{path}: {error}"));
+            warnings.push(error.to_string());
             None
         }
     }
+}
+
+fn count(
+    result: &Result<usize, DocumentError>,
+    path: &str,
+    required: bool,
+    warnings: &mut Vec<String>,
+) -> usize {
+    entry(result, path, required, warnings)
+        .copied()
+        .unwrap_or_default()
 }
 
 fn read_bytes(
@@ -297,31 +289,21 @@ fn read_bytes(
 ) -> Option<Vec<u8>> {
     match archive.read(path) {
         Ok(bytes) => Some(bytes),
-        Err(ExportError::MissingFile(_)) => {
-            if required {
-                warnings.push(format!("missing required file: {path}"));
-            }
-            None
-        }
         Err(error) => {
-            warnings.push(format!("{path}: {error}"));
+            warn_read(path, required, &error, warnings);
             None
         }
     }
 }
 
-fn count_jsonl(
-    archive: &ExportArchive,
-    path: &str,
-    required: bool,
-    warnings: &mut Vec<String>,
-) -> usize {
-    read_bytes(archive, path, required, warnings).map_or(0, |bytes| {
-        bytes
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.iter().all(|byte| byte.is_ascii_whitespace()))
-            .count()
-    })
+fn warn_read(path: &str, required: bool, error: &ExportError, warnings: &mut Vec<String>) {
+    if matches!(error, ExportError::MissingFile(_)) {
+        if required {
+            warnings.push(format!("missing required file: {path}"));
+        }
+    } else {
+        warnings.push(format!("{path}: {error}"));
+    }
 }
 
 fn count_nonzero_u16(data: &[u8]) -> u64 {
@@ -338,34 +320,4 @@ fn deduplicate(warnings: Vec<String>) -> Vec<String> {
         .into_iter()
         .filter(|warning| seen.insert(warning.clone()))
         .collect()
-}
-
-#[derive(serde::Deserialize)]
-struct ChunksFile {
-    #[serde(default)]
-    chunk_width: u32,
-    #[serde(default)]
-    chunk_height: u32,
-    #[serde(default)]
-    chunks: Vec<Value>,
-}
-
-#[derive(serde::Deserialize)]
-struct PaletteFile {
-    #[serde(default)]
-    tiles: Vec<Value>,
-    #[serde(default)]
-    tile_assets: BTreeMap<String, Value>,
-}
-
-#[derive(serde::Deserialize)]
-struct LiquidsFile {
-    #[serde(default)]
-    liquids: Vec<Value>,
-}
-
-#[derive(serde::Deserialize)]
-struct SpriteEntry {
-    #[serde(default)]
-    png: Option<String>,
 }

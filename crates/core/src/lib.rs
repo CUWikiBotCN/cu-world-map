@@ -5,6 +5,7 @@
 //! renderer.
 
 mod archive;
+pub mod document;
 mod error;
 mod groups;
 mod model;
@@ -27,13 +28,10 @@ pub use settings::{
 };
 pub use summary::{Counts, ExportSummary, FileSummary, RenderSummary};
 
-use serde::de::DeserializeOwned;
-
 #[derive(Debug)]
 pub struct Export {
     archive: ExportArchive,
-    manifest: Manifest,
-    world: World,
+    document: document::Document,
     summary: ExportSummary,
 }
 
@@ -50,37 +48,11 @@ impl Export {
     }
 
     fn from_archive(archive: ExportArchive) -> Result<Self, ExportError> {
-        let manifest: Manifest = parse_required(&archive, "manifest.json")?;
-        if manifest.format != "cuwe" {
-            return Err(ExportError::Format(format!(
-                "manifest format is {:?}, expected \"cuwe\"",
-                manifest.format
-            )));
-        }
-        if manifest.schema_version != 1 {
-            return Err(ExportError::Format(format!(
-                "unsupported schema version {}; this viewer reads version 1",
-                manifest.schema_version
-            )));
-        }
-
-        let world: World = parse_required(&archive, "world.json")?;
-        if world.size.width == 0 || world.size.height == 0 {
-            return Err(ExportError::Format(
-                "world.json describes an empty world".to_owned(),
-            ));
-        }
-        if world.size.chunk_size == 0 {
-            return Err(ExportError::Format(
-                "world.json has chunk_size 0".to_owned(),
-            ));
-        }
-
-        let summary = summary::build_summary(&archive, &manifest, &world);
+        let (document, inputs) = document::Document::load(&archive)?;
+        let summary = summary::build_summary(&archive, &document, &inputs);
         Ok(Self {
             archive,
-            manifest,
-            world,
+            document,
             summary,
         })
     }
@@ -89,12 +61,16 @@ impl Export {
         &self.summary
     }
 
+    pub fn document(&self) -> &document::Document {
+        &self.document
+    }
+
     pub fn manifest(&self) -> &Manifest {
-        &self.manifest
+        &self.document.manifest
     }
 
     pub fn world(&self) -> &World {
-        &self.world
+        &self.document.world
     }
 
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, ExportError> {
@@ -106,26 +82,33 @@ impl Export {
     }
 }
 
-fn parse_required<T: DeserializeOwned>(
-    archive: &ExportArchive,
-    path: &str,
-) -> Result<T, ExportError> {
-    let bytes = archive.read(path)?;
-    serde_json::from_slice(&bytes).map_err(|source| ExportError::Json {
-        path: path.to_owned(),
-        source,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const SYNTHETIC: &[u8] = include_bytes!("../../../fixtures/synthetic.cuwe.zip");
+    const PARSED_ENTRIES: &[&str] = &[
+        "manifest.json",
+        "world.json",
+        "palette.json",
+        "chunks.json",
+        "liquids.json",
+        "sprites.json",
+        "materials.json",
+        "textures.json",
+        "objects.jsonl",
+        "tilemaps.jsonl",
+        "tile_xform_extra.jsonl",
+        "placements.jsonl",
+        "overlays/block_damage.json",
+        "mods.json",
+        "sync.json",
+    ];
 
     #[test]
     fn reads_the_synthetic_export() {
         let export = Export::open_zip(SYNTHETIC).expect("fixture opens");
+        assert_file_passes(&export);
         let summary = export.summary();
 
         assert_eq!(summary.format, "cuwe");
@@ -172,5 +155,27 @@ mod tests {
         assert_eq!(blocks.len(), 128 * 128 * 2);
         assert!(export.contains_file("sprites.json"));
         assert!(!export.contains_file("missing.json"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires CUWE_PARSE_INVENTORY with local export paths"]
+    fn reports_real_export_parse_passes() {
+        let paths = std::env::var_os("CUWE_PARSE_INVENTORY").expect("provide local export paths");
+        for path in std::env::split_paths(&paths) {
+            println!("{}", path.display());
+            let bytes = std::fs::read(path).expect("read export ZIP");
+            let export = Export::open_zip(&bytes).expect("open export ZIP");
+            assert_file_passes(&export);
+        }
+    }
+
+    fn assert_file_passes(export: &Export) {
+        let passes = document::take_file_passes();
+        for path in PARSED_ENTRIES {
+            let count = passes.get(path).copied().unwrap_or(0);
+            assert_eq!(count, usize::from(export.contains_file(path)), "{path}");
+            println!("{path}={count}");
+        }
     }
 }

@@ -9,12 +9,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
+use cu_world_map_core::document::{
+    Derived, DocumentError, Liquid, ObjectRecord, Sorting, SpriteInfo,
+};
 use cu_world_map_core::{
     Export, ExportError, GroupRegistry, ObjectFacts, World, normalize_type_name,
 };
 use image::RgbaImage;
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::pick::{PickIndex, PickObject};
@@ -232,17 +233,8 @@ pub struct SceneStats {
 pub enum SceneError {
     #[error(transparent)]
     Export(#[from] ExportError),
-    #[error("invalid JSON in {path}: {source}")]
-    Json {
-        path: String,
-        source: serde_json::Error,
-    },
-    #[error("invalid JSONL in {path} line {line}: {source}")]
-    JsonLine {
-        path: String,
-        line: usize,
-        source: serde_json::Error,
-    },
+    #[error(transparent)]
+    Document(#[from] DocumentError),
     #[error("bad grid {path}: {message}")]
     Grid { path: String, message: String },
     #[error("PNG {path}: {source}")]
@@ -254,30 +246,37 @@ pub enum SceneError {
     AtlasFull,
 }
 
+impl From<&DocumentError> for SceneError {
+    fn from(error: &DocumentError) -> Self {
+        Self::Document(error.clone())
+    }
+}
+
 pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, SceneError> {
-    let world = export.world();
+    let document = export.document();
+    let world = &document.world;
     let mut warnings = Vec::new();
 
-    let palette: PaletteFile = read_json(export, "palette.json")?;
-    let chunks_file: ChunksFile = read_json(export, "chunks.json")?;
-    let liquids: LiquidsFile = read_json(export, "liquids.json")?;
-    let sprites: BTreeMap<String, SpriteInfo> = read_json(export, "sprites.json")?;
-    let materials: BTreeMap<String, Value> = read_json(export, "materials.json")?;
-    let objects: Vec<ObjectRecord> = read_jsonl(export, "objects.jsonl")?;
-    let tilemaps: Vec<TilemapRecord> = read_jsonl(export, "tilemaps.jsonl")?;
+    let palette = document.palette.as_ref()?;
+    let chunks_file = document.chunks.as_ref()?;
+    let liquids = document.liquids.as_ref()?;
+    let sprites = document.sprites.as_ref()?;
+    let materials = document.materials.as_ref()?;
+    let objects = document.objects.as_ref()?;
+    let tilemaps = document.tilemaps.as_ref()?;
     let object_index: HashMap<i64, u32> = objects
         .iter()
         .enumerate()
         .map(|(index, object)| (object.id, (index + 1) as u32))
         .collect();
-    let active_objects = build_active_map(&objects);
-    let (group_counts, type_counts) = collect_group_stats(&objects, groups, &active_objects);
-    let (types, object_types) = build_type_table(&objects, groups, &object_index);
-    let object_meta = build_object_meta(&objects, &object_index);
+    let active_objects = build_active_map(objects);
+    let (group_counts, type_counts) = collect_group_stats(objects, groups, &active_objects);
+    let (types, object_types) = build_type_table(objects, groups, &object_index);
+    let object_meta = build_object_meta(objects, &object_index);
     let observer_default_hidden = !immortal_snail(&world.run);
 
     let block_lit = is_material_lit(
-        &materials,
+        materials,
         world
             .world_tilemap
             .get("renderer")
@@ -287,7 +286,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
     let lighting = build_lighting(
         export,
         world,
-        &objects,
+        objects,
         &active_objects,
         &object_types,
         &object_index,
@@ -300,7 +299,11 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         .map(|layer| (layer.id, layer.value))
         .collect();
 
-    let block_sort = block_sort_key(world, &layer_values);
+    let block_sort = sort_key(
+        document.block_sorting.as_ref(),
+        &layer_values,
+        FALLBACK_BLOCK_SORT,
+    );
     let liquid_sort = liquids
         .liquids
         .iter()
@@ -315,12 +318,12 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         .filter(|component| component.type_name == "UnityEngine.LineRenderer")
         .filter_map(|component| component.main_texture.clone())
         .collect();
-    let atlas_data = build_atlas(export, &sprites, &line_texture_keys, &mut warnings)?;
+    let atlas_data = build_atlas(export, sprites, &line_texture_keys, &mut warnings)?;
     let atlas = atlas_data.atlas;
     let sprite_refs = atlas_data.sprites;
     let line_refs = atlas_data.lines;
     let white_uv = atlas.entries[WHITE_KEY].uv;
-    let wwmr = build_wwmr(export, world, &objects, &sprites, &mut warnings)?;
+    let wwmr = build_wwmr(export, world, objects, sprites, &mut warnings)?;
 
     let mut chunk_builders: BTreeMap<(i32, i32), ChunkBuilder> = BTreeMap::new();
     for record in &chunks_file.chunks {
@@ -352,8 +355,8 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
     let half_h = world.size.half_height;
     let cells = u64::from(width) * u64::from(height);
 
-    let blocks = read_bytes(export, "blocks.u16le.bin")?;
-    let xforms = read_bytes(export, "tile_xform.u8.bin")?;
+    let blocks = export.read_file("blocks.u16le.bin")?;
+    let xforms = export.read_file("tile_xform.u8.bin")?;
     if blocks.len() as u64 != cells * 2 {
         return Err(SceneError::Grid {
             path: "blocks.u16le.bin".to_owned(),
@@ -395,7 +398,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
                 .unwrap_or_else(|| format!("liquid {index}"))
         })
         .collect();
-    let extra_xforms = read_extra_xforms(export)?;
+    let extra_xforms = document.extra_xforms.as_ref()?;
 
     let tile_refs: Vec<Option<TileRef>> = palette
         .tiles
@@ -465,7 +468,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         builder.block_count = builder.instances.len() as u32;
     }
 
-    let fluid = read_bytes(export, "fluid.u8.bin")?;
+    let fluid = export.read_file("fluid.u8.bin")?;
     if fluid.len() as u64 != cells {
         return Err(SceneError::Grid {
             path: "fluid.u8.bin".to_owned(),
@@ -479,11 +482,11 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         .map(|liquid| liquid_color(export, liquid, &mut warnings))
         .collect();
     let liquid_textures =
-        build_liquid_textures(export, &liquids.liquids, &materials, &mut warnings)?;
+        build_liquid_textures(export, &liquids.liquids, materials, &mut warnings)?;
     let liquid_lit: Vec<bool> = liquids
         .liquids
         .iter()
-        .map(|liquid| is_material_lit(&materials, liquid.material.as_deref()))
+        .map(|liquid| is_material_lit(materials, liquid.material.as_deref()))
         .collect();
     let liquid_sorts: Vec<(i64, i64)> = liquids
         .liquids
@@ -632,7 +635,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
             .unwrap_or([chunk_size as f32, chunk_size as f32]);
         let mode = background.draw_mode.as_deref().unwrap_or("Simple");
         let geometry = sprite.geometry(mode, Some(size));
-        let lit = is_material_lit(&materials, background.material.as_deref());
+        let lit = is_material_lit(materials, background.material.as_deref());
         let mut instance = make_instance(
             position,
             [[1.0, 0.0], [0.0, 1.0]],
@@ -680,7 +683,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         })
         .collect();
 
-    for object in &objects {
+    for object in objects {
         if !active_objects.get(&object.id).copied().unwrap_or(false) {
             continue;
         }
@@ -766,7 +769,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
             {
                 continue;
             }
-            let lit = is_material_lit(&materials, component.material.as_deref());
+            let lit = is_material_lit(materials, component.material.as_deref());
             let mut instance = make_instance(
                 [object.position[0], object.position[1]],
                 linear,
@@ -824,7 +827,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         }
     }
 
-    for object in &objects {
+    for object in objects {
         if !active_objects.get(&object.id).copied().unwrap_or(false) {
             continue;
         }
@@ -909,7 +912,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
                 .as_ref()
                 .and_then(line_color)
                 .unwrap_or(c0);
-            let lit = is_material_lit(&materials, component.material.as_deref());
+            let lit = is_material_lit(materials, component.material.as_deref());
             let key = sort_key(component.sorting.as_ref(), &layer_values, (0, 0));
             let target = if key <= block_sort {
                 &mut below
@@ -974,7 +977,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         }
     }
 
-    for record in &tilemaps {
+    for record in tilemaps {
         if !record.renderer.enabled {
             continue;
         }
@@ -985,7 +988,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
             &mut above
         };
         let base_color = record.color;
-        let lit = is_material_lit(&materials, record.renderer.material.as_deref());
+        let lit = is_material_lit(materials, record.renderer.material.as_deref());
         for cell in &record.cells {
             let Some(cell) = parse_tilemap_cell(cell) else {
                 continue;
@@ -1470,16 +1473,6 @@ fn decode_xform(code: u8, extra: Option<&[f32; 16]>) -> Option<[[f32; 2]; 2]> {
     Some([[cos * mirror, -sin], [sin * mirror, cos]])
 }
 
-fn block_sort_key(world: &World, layer_values: &HashMap<i64, i64>) -> (i64, i64) {
-    world
-        .world_tilemap
-        .get("renderer")
-        .and_then(|renderer| renderer.get("sorting"))
-        .and_then(|sorting| serde_json::from_value::<Sorting>(sorting.clone()).ok())
-        .map(|sorting| sort_key(Some(&sorting), layer_values, FALLBACK_BLOCK_SORT))
-        .unwrap_or(FALLBACK_BLOCK_SORT)
-}
-
 fn sort_key(
     sorting: Option<&Sorting>,
     layer_values: &HashMap<i64, i64>,
@@ -1498,314 +1491,6 @@ fn sort_key(
         .unwrap_or(fallback.0);
     let order = sorting.order.unwrap_or(fallback.1);
     (value, order)
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct Sorting {
-    #[serde(default)]
-    layer_value: Option<i64>,
-    #[serde(default)]
-    order: Option<i64>,
-    #[serde(default)]
-    layer_id: Option<i64>,
-}
-
-#[derive(Deserialize)]
-struct PaletteFile {
-    #[serde(default)]
-    tiles: Vec<PaletteTile>,
-    #[serde(default)]
-    tile_assets: BTreeMap<String, TileAsset>,
-}
-
-#[derive(Deserialize)]
-struct PaletteTile {
-    #[serde(default)]
-    asset: Option<String>,
-    #[serde(default)]
-    block_info: Value,
-}
-
-#[derive(Deserialize)]
-struct TileAsset {
-    #[serde(default)]
-    sprite: Option<String>,
-    #[serde(default)]
-    color: Option<[f32; 4]>,
-}
-
-#[derive(Deserialize)]
-struct ChunksFile {
-    #[serde(default)]
-    chunk_width: u32,
-    #[serde(default)]
-    chunk_height: u32,
-    #[serde(default)]
-    chunks: Vec<ChunkRecord>,
-}
-
-#[derive(Deserialize)]
-struct ChunkRecord {
-    cx: i32,
-    cy: i32,
-    #[serde(default)]
-    background: Option<Background>,
-}
-
-#[derive(Deserialize)]
-struct Background {
-    #[serde(default)]
-    object: Option<i64>,
-    #[serde(default)]
-    sprite: Option<String>,
-    #[serde(default)]
-    material: Option<String>,
-    #[serde(default)]
-    color: Option<[f32; 4]>,
-    #[serde(default)]
-    sorting: Option<Sorting>,
-    #[serde(default)]
-    draw_mode: Option<String>,
-    #[serde(default)]
-    size: Option<[f32; 2]>,
-    #[serde(default)]
-    position: Option<[f32; 3]>,
-}
-
-#[derive(Deserialize)]
-struct LiquidsFile {
-    #[serde(default)]
-    liquids: Vec<Liquid>,
-    #[serde(default = "default_surface_rule")]
-    surface_rule: SurfaceRule,
-}
-
-#[derive(Deserialize)]
-struct Liquid {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    swatch: Option<String>,
-    #[serde(default)]
-    material: Option<String>,
-    #[serde(default)]
-    start_color: Option<[f32; 4]>,
-    #[serde(default)]
-    sorting: Option<Sorting>,
-}
-
-#[derive(Deserialize)]
-struct SurfaceRule {
-    #[serde(default = "default_cell_size")]
-    cell_size: f32,
-    #[serde(default = "default_surface_height")]
-    surface_height: f32,
-    #[serde(default = "default_surface_offset")]
-    surface_offset_y: f32,
-}
-
-fn default_surface_rule() -> SurfaceRule {
-    SurfaceRule {
-        cell_size: default_cell_size(),
-        surface_height: default_surface_height(),
-        surface_offset_y: default_surface_offset(),
-    }
-}
-
-fn default_cell_size() -> f32 {
-    1.25
-}
-
-fn default_surface_height() -> f32 {
-    0.625
-}
-
-fn default_surface_offset() -> f32 {
-    -0.3125
-}
-
-#[derive(Deserialize)]
-struct TextureInfo {
-    #[serde(default)]
-    png: Option<String>,
-    #[serde(default = "default_true")]
-    srgb: bool,
-}
-
-#[derive(Deserialize)]
-struct SpriteInfo {
-    #[serde(default)]
-    png: Option<String>,
-    #[serde(default)]
-    rect: [f32; 4],
-    #[serde(default)]
-    texture_rect: Option<[f32; 4]>,
-    #[serde(default)]
-    texture_rect_offset: Option<[f32; 2]>,
-    #[serde(default)]
-    pivot: [f32; 2],
-    #[serde(default)]
-    pixels_per_unit: f32,
-    #[serde(default)]
-    png_rect: Option<[f32; 4]>,
-}
-
-#[derive(Deserialize)]
-struct ObjectRecord {
-    #[serde(default)]
-    id: i64,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    parent: Option<i64>,
-    #[serde(default)]
-    base_name: String,
-    #[serde(default)]
-    category: String,
-    #[serde(default)]
-    active_self: Option<bool>,
-    #[serde(default)]
-    active_in_hierarchy: bool,
-    #[serde(default)]
-    player: Option<PlayerRef>,
-    #[serde(default)]
-    inactive_by: Option<String>,
-    #[serde(default)]
-    net_synced: bool,
-    #[serde(default)]
-    position: [f32; 3],
-    #[serde(default)]
-    euler_z: f32,
-    #[serde(default = "one_scale")]
-    lossy_scale: [f32; 3],
-    #[serde(default)]
-    components: Vec<Component>,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-struct PlayerRef {
-    #[serde(default)]
-    index: i64,
-    #[serde(default)]
-    local: bool,
-}
-
-fn one_scale() -> [f32; 3] {
-    [1.0, 1.0, 1.0]
-}
-
-#[derive(Deserialize)]
-struct Component {
-    #[serde(rename = "type")]
-    type_name: String,
-    #[serde(default)]
-    enabled: Option<bool>,
-    #[serde(rename = "$error", default)]
-    error: Option<String>,
-    #[serde(default)]
-    sprite: Option<String>,
-    #[serde(default)]
-    material: Option<String>,
-    #[serde(default)]
-    color: Option<[f32; 4]>,
-    #[serde(default)]
-    flip_x: bool,
-    #[serde(default)]
-    flip_y: bool,
-    #[serde(default)]
-    draw_mode: Option<String>,
-    #[serde(default)]
-    size: Option<[f32; 2]>,
-    #[serde(default)]
-    sorting: Option<Sorting>,
-    #[serde(default)]
-    use_world_space: Option<bool>,
-    #[serde(default)]
-    positions: Option<Vec<[f32; 3]>>,
-    #[serde(default)]
-    start_width: Option<f32>,
-    #[serde(default)]
-    end_width: Option<f32>,
-    #[serde(default)]
-    start_color: Option<Value>,
-    #[serde(default)]
-    end_color: Option<Value>,
-    #[serde(default)]
-    texture_mode: Option<String>,
-    #[serde(default)]
-    main_texture: Option<String>,
-    #[serde(default)]
-    light_type: Option<String>,
-    #[serde(default)]
-    cookie_sprite: Option<String>,
-    #[serde(default)]
-    intensity: Option<f32>,
-    #[serde(default)]
-    inner_radius: Option<f32>,
-    #[serde(default)]
-    outer_radius: Option<f32>,
-    #[serde(default)]
-    inner_angle: Option<f32>,
-    #[serde(default)]
-    outer_angle: Option<f32>,
-    #[serde(default)]
-    falloff_intensity: Option<f32>,
-    #[serde(default)]
-    volume_enabled: bool,
-    #[serde(default)]
-    volume_intensity: Option<f32>,
-    #[serde(default)]
-    derived: Option<Derived>,
-}
-
-#[derive(Clone, Default, Deserialize)]
-struct Derived {
-    #[serde(default)]
-    average_color: Option<[f32; 4]>,
-    #[serde(default)]
-    fill_amount: Option<f32>,
-}
-
-#[derive(Deserialize)]
-struct TilemapRecord {
-    #[serde(default)]
-    object: Option<i64>,
-    #[serde(default)]
-    position: [f32; 3],
-    #[serde(default = "one_scale")]
-    lossy_scale: [f32; 3],
-    #[serde(default)]
-    tile_anchor: [f32; 3],
-    #[serde(default)]
-    color: Option<[f32; 4]>,
-    #[serde(default)]
-    renderer: TilemapRenderer,
-    #[serde(default)]
-    cells: Vec<Vec<Value>>,
-}
-
-#[derive(Deserialize)]
-struct TilemapRenderer {
-    #[serde(default = "default_true")]
-    enabled: bool,
-    #[serde(default)]
-    material: Option<String>,
-    #[serde(default)]
-    sorting: Option<Sorting>,
-}
-
-impl Default for TilemapRenderer {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            material: None,
-            sorting: None,
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 struct TilemapCell<'a> {
@@ -1874,22 +1559,6 @@ fn color_from_value(value: &Value) -> Option<[f32; 4]> {
         values[2].as_f64()? as f32,
         values.get(3).and_then(Value::as_f64).unwrap_or(1.0) as f32,
     ])
-}
-
-fn read_extra_xforms(export: &Export) -> Result<HashMap<(i32, i32), [f32; 16]>, SceneError> {
-    let records: Vec<ExtraXform> = read_jsonl(export, "tile_xform_extra.jsonl")?;
-    let mut map = HashMap::new();
-    for record in records {
-        map.insert((record.x, record.y), record.m);
-    }
-    Ok(map)
-}
-
-#[derive(Deserialize)]
-struct ExtraXform {
-    x: i32,
-    y: i32,
-    m: [f32; 16],
 }
 
 /// Port of `FluidManager.SimulationStep`, run until nothing falls for a while.
@@ -2232,14 +1901,15 @@ fn build_liquid_textures(
     materials: &BTreeMap<String, Value>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<LiquidTextures>, SceneError> {
-    let textures: BTreeMap<String, TextureInfo> = match read_json(export, "textures.json") {
-        Ok(textures) => textures,
-        Err(SceneError::Export(ExportError::MissingFile(_))) => BTreeMap::new(),
-        Err(error) => return Err(error),
+    let textures = match &export.document().textures {
+        Ok(textures) => Some(textures),
+        Err(error) if error.is_missing() => None,
+        Err(error) => return Err(error.into()),
     };
     if liquids.is_empty() {
         return Ok(None);
     }
+    let texture_png = |key: &str| textures?.get(key)?.png.as_deref();
     let mut layers = Vec::with_capacity(7);
     for (index, liquid) in liquids.iter().enumerate().take(7) {
         let material = liquid.material.as_ref().and_then(|key| materials.get(key));
@@ -2247,8 +1917,7 @@ fn build_liquid_textures(
         let key = material_texture_by_name(material, wanted);
         let pixels = key
             .as_deref()
-            .and_then(|key| textures.get(key))
-            .and_then(|info| info.png.as_deref())
+            .and_then(texture_png)
             .and_then(|png| load_liquid_image(export, png, warnings))
             .or_else(|| {
                 let color = liquid_color(export, liquid, warnings);
@@ -2268,8 +1937,7 @@ fn build_liquid_textures(
         .filter_map(|liquid| liquid.material.as_ref())
         .filter_map(|key| materials.get(key))
         .find_map(|material| material_texture_by_name(Some(material), "LIQUIDCIRCLE"))
-        .and_then(|key| textures.get(&key))
-        .and_then(|info| info.png.as_deref())
+        .and_then(|key| texture_png(&key))
         .and_then(|png| load_liquid_image(export, png, warnings))
         .unwrap_or_else(|| vec![255; 256 * 256 * 4]);
     Ok(Some(LiquidTextures {
@@ -2365,11 +2033,10 @@ fn build_atlas(
         warnings.push(format!("{missing} sprite PNGs are missing"));
     }
 
-    let textures: BTreeMap<String, TextureInfo> =
-        read_json(export, "textures.json").unwrap_or_default();
+    let textures = export.document().textures.as_ref().ok();
     let mut line_sources: BTreeMap<String, String> = BTreeMap::new();
     for key in line_texture_keys {
-        let Some(info) = textures.get(key) else {
+        let Some(info) = textures.and_then(|textures| textures.get(key)) else {
             warnings.push(format!("line texture {key} is missing from textures.json"));
             continue;
         };
@@ -2863,14 +2530,14 @@ fn load_wallhole_ground(
     let Some(key) = key else {
         return Ok(transparent);
     };
-    let textures: BTreeMap<String, TextureInfo> = match read_json(export, "textures.json") {
+    let textures = match &export.document().textures {
         Ok(textures) => textures,
-        Err(SceneError::Export(ExportError::MissingFile(_))) => {
+        Err(error) if error.is_missing() => {
             warnings
                 .push("textures.json is missing; wallhole sky uses no ground texture".to_owned());
             return Ok(transparent);
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     };
     let Some(png) = textures.get(key).and_then(|info| info.png.as_ref()) else {
         warnings.push(format!(
@@ -2924,13 +2591,13 @@ fn build_lighting(
         warnings.push("render.falloff_lookup is missing; lighting is unavailable".to_owned());
         return Ok(None);
     };
-    let textures: BTreeMap<String, TextureInfo> = match read_json(export, "textures.json") {
+    let textures = match &export.document().textures {
         Ok(textures) => textures,
-        Err(SceneError::Export(ExportError::MissingFile(_))) => {
+        Err(error) if error.is_missing() => {
             warnings.push("textures.json is missing; lighting is unavailable".to_owned());
             return Ok(None);
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     };
     let Some(info) = textures.get(falloff_key) else {
         warnings.push(format!(
@@ -3052,35 +2719,6 @@ fn build_lighting(
         falloff_srgb: info.srgb,
         falloff_pixels,
     }))
-}
-
-fn read_json<T: DeserializeOwned>(export: &Export, path: &str) -> Result<T, SceneError> {
-    let bytes = export.read_file(path)?;
-    serde_json::from_slice(&bytes).map_err(|source| SceneError::Json {
-        path: path.to_owned(),
-        source,
-    })
-}
-
-fn read_jsonl<T: DeserializeOwned>(export: &Export, path: &str) -> Result<Vec<T>, SceneError> {
-    let bytes = export.read_file(path)?;
-    let mut out = Vec::new();
-    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
-        if line.iter().all(|byte| byte.is_ascii_whitespace()) {
-            continue;
-        }
-        let value = serde_json::from_slice(line).map_err(|source| SceneError::JsonLine {
-            path: path.to_owned(),
-            line: index + 1,
-            source,
-        })?;
-        out.push(value);
-    }
-    Ok(out)
-}
-
-fn read_bytes(export: &Export, path: &str) -> Result<Vec<u8>, SceneError> {
-    Ok(export.read_file(path)?)
 }
 
 #[cfg(test)]

@@ -108,7 +108,7 @@ impl ExportArchive {
         Ok(data)
     }
 
-    fn read_uncached(&self, path: &str) -> Result<Vec<u8>, ExportError> {
+    pub(crate) fn read_uncached(&self, path: &str) -> Result<Vec<u8>, ExportError> {
         check_relative_path(path)?;
         match &self.source {
             Source::Zip(bytes) => {
