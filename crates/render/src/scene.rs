@@ -252,7 +252,62 @@ impl From<&DocumentError> for SceneError {
     }
 }
 
+/// Wall-clock duration of each `build_scene` phase, in milliseconds.
+pub type ScenePhases = Vec<(&'static str, f64)>;
+
 pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, SceneError> {
+    build_scene_inner(export, groups, &mut PhaseTimer::disabled())
+}
+
+/// Build the scene and time each phase with `now` (milliseconds, monotonic).
+pub fn build_scene_profiled(
+    export: &Export,
+    groups: &GroupRegistry,
+    now: &dyn Fn() -> f64,
+) -> Result<(Scene, ScenePhases), SceneError> {
+    let mut timer = PhaseTimer::new(now);
+    let scene = build_scene_inner(export, groups, &mut timer)?;
+    timer.mark("assemble");
+    Ok((scene, timer.phases))
+}
+
+struct PhaseTimer<'a> {
+    now: Option<&'a dyn Fn() -> f64>,
+    last: f64,
+    phases: ScenePhases,
+}
+
+impl<'a> PhaseTimer<'a> {
+    fn disabled() -> Self {
+        Self {
+            now: None,
+            last: 0.0,
+            phases: Vec::new(),
+        }
+    }
+
+    fn new(now: &'a dyn Fn() -> f64) -> Self {
+        Self {
+            now: Some(now),
+            last: now(),
+            phases: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, phase: &'static str) {
+        if let Some(now) = self.now {
+            let time = now();
+            self.phases.push((phase, time - self.last));
+            self.last = time;
+        }
+    }
+}
+
+fn build_scene_inner(
+    export: &Export,
+    groups: &GroupRegistry,
+    timer: &mut PhaseTimer<'_>,
+) -> Result<Scene, SceneError> {
     let document = export.document();
     let world = &document.world;
     let mut warnings = Vec::new();
@@ -274,6 +329,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
     let (types, object_types) = build_type_table(objects, groups, &object_index);
     let object_meta = build_object_meta(objects, &object_index);
     let observer_default_hidden = !immortal_snail(&world.run);
+    timer.mark("object_tables");
 
     let block_lit = is_material_lit(
         materials,
@@ -293,6 +349,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         &mut warnings,
     )?;
 
+    timer.mark("lighting");
     let layer_values: HashMap<i64, i64> = world
         .sorting_layers
         .iter()
@@ -323,8 +380,10 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
     let sprite_refs = atlas_data.sprites;
     let line_refs = atlas_data.lines;
     let white_uv = atlas.entries[WHITE_KEY].uv;
+    timer.mark("atlas");
     let wwmr = build_wwmr(export, world, objects, sprites, &mut warnings)?;
 
+    timer.mark("wwmr");
     let mut chunk_builders: BTreeMap<(i32, i32), ChunkBuilder> = BTreeMap::new();
     for record in &chunks_file.chunks {
         chunk_builders
@@ -369,6 +428,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
             message: format!("{} bytes, expected {cells}", xforms.len()),
         });
     }
+    timer.mark("read_grids");
     let block_ids: Vec<u16> = blocks
         .as_chunks::<2>()
         .0
@@ -468,6 +528,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         builder.block_count = builder.instances.len() as u32;
     }
 
+    timer.mark("block_instances");
     let fluid = export.read_file("fluid.u8.bin")?;
     if fluid.len() as u64 != cells {
         return Err(SceneError::Grid {
@@ -476,6 +537,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         });
     }
     let fluid = settle_fluid(fluid, &solid, width, height);
+    timer.mark("settle_fluid");
     let liquid_colors: Vec<[f32; 4]> = liquids
         .liquids
         .iter()
@@ -483,6 +545,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         .collect();
     let liquid_textures =
         build_liquid_textures(export, &liquids.liquids, materials, &mut warnings)?;
+    timer.mark("liquid_textures");
     let liquid_lit: Vec<bool> = liquids
         .liquids
         .iter()
@@ -557,6 +620,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         }
     }
 
+    timer.mark("liquid_instances");
     let mut chunks: Vec<ChunkInstances> = chunk_builders
         .into_values()
         .map(|builder| {
@@ -590,6 +654,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         .collect();
     chunks.sort_by_key(|chunk| (chunk.cx, chunk.cy));
 
+    timer.mark("chunk_finalize");
     let mut backgrounds: Vec<SortedInstance> = Vec::new();
     let mut wallhole_records: Vec<WallHoleRecord> = Vec::new();
     let mut wallhole_ground: Option<String> = None;
@@ -660,6 +725,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         background_instances += 1;
     }
 
+    timer.mark("backgrounds");
     let containers: HashMap<i64, ContainerInfo> = objects
         .iter()
         .filter_map(|object| {
@@ -683,6 +749,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         })
         .collect();
 
+    timer.mark("containers");
     for object in objects {
         if !active_objects.get(&object.id).copied().unwrap_or(false) {
             continue;
@@ -827,6 +894,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         }
     }
 
+    timer.mark("sprite_objects");
     for object in objects {
         if !active_objects.get(&object.id).copied().unwrap_or(false) {
             continue;
@@ -977,6 +1045,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         }
     }
 
+    timer.mark("lines");
     for record in tilemaps {
         if !record.renderer.enabled {
             continue;
@@ -1038,6 +1107,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
     below.sort_by_key(|item| (item.key, item.tie));
     above.sort_by_key(|item| (item.key, item.tie));
 
+    timer.mark("tilemaps_sort");
     let records_by_index: HashMap<u32, &ObjectRecord> = objects
         .iter()
         .filter_map(|object| object_index.get(&object.id).map(|index| (*index, object)))
@@ -1105,6 +1175,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         pick_objects.into_values().collect(),
     ));
 
+    timer.mark("pick_index");
     let backgrounds: Vec<Instance> = backgrounds.into_iter().map(|item| item.instance).collect();
     let below: Vec<Instance> = below.into_iter().map(|item| item.instance).collect();
     let above: Vec<Instance> = above.into_iter().map(|item| item.instance).collect();
@@ -1166,6 +1237,7 @@ pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, Sce
         })
         .unwrap_or_default();
 
+    timer.mark("wallholes_post");
     warnings.sort();
     warnings.dedup();
 
@@ -1568,59 +1640,98 @@ fn color_from_value(value: &Value) -> Option<[f32; 4]> {
 /// The private renderer's `liquids.py` also drains the bottom rows and merges
 /// groundwater with algae. Those extra rules have no independent source, so they
 /// are deliberately not applied here.
+/// Let liquid fall and spread sideways until it stops falling (or 600 steps).
+///
+/// Semantics (pinned by `settling_matches_full_scan_reference`): each step visits
+/// the interior liquid cells present at the start of the step in column-major
+/// order and moves each at most once, down first, else to a free side.
+///
+/// The original rescanned the whole byte grid every step and retried every cell;
+/// L4 runs all 600 steps over 1024×1024 cells, which cost ~1.6 s in wasm. Instead:
+/// - `occupied` is a bitset of interior liquid cells, read in index order;
+/// - `awake` marks cells that might move. A blocked cell only becomes movable when
+///   the cell below or beside it empties, so emptying a cell wakes its upper, left
+///   and right neighbours. Wakes later in the visit order take effect in the same
+///   step, earlier ones in the next, matching the in-place sweep. Blocked cells
+///   consume no random numbers, so skipping them keeps the output identical.
 fn settle_fluid(mut fluid: Vec<u8>, solid: &[bool], width: u32, height: u32) -> Vec<u8> {
     let width = width as usize;
     let height = height as usize;
     if width < 4 || height < 4 {
         return fluid;
     }
+    let interior = |index: usize| {
+        let (x, y) = (index / height, index % height);
+        (1..width - 2).contains(&x) && (1..height - 2).contains(&y)
+    };
+    let set = |bits: &mut [u64], index: usize| bits[index / 64] |= 1 << (index % 64);
+    let clear = |bits: &mut [u64], index: usize| bits[index / 64] &= !(1 << (index % 64));
+    let free = |fluid: &[u8], index: usize| fluid[index] == 0 && !solid[index];
+
+    let words = fluid.len().div_ceil(64);
+    let mut occupied = vec![0u64; words];
+    for (index, value) in fluid.iter().enumerate() {
+        if *value != 0 && interior(index) {
+            set(&mut occupied, index);
+        }
+    }
+    let mut awake = occupied.clone();
+    let mut start = vec![0u64; words];
     let mut seed = 0x1234_5678u32;
     let mut quiet = 0u32;
     for _ in 0..600 {
+        start.copy_from_slice(&occupied);
         let mut moved = 0u32;
-        let mut positions = Vec::new();
-        for x in 1..width - 2 {
-            for y in 1..height - 2 {
-                let index = x * height + y;
-                if fluid[index] != 0 {
-                    positions.push((x, y));
+        for word_index in 0..words {
+            let base = word_index * 64;
+            // Re-read `awake` after each visit: a move can wake later cells in this word.
+            let mut done = 0u64;
+            loop {
+                let pending = start[word_index] & awake[word_index] & !done;
+                if pending == 0 {
+                    break;
                 }
-            }
-        }
-        for (x, y) in positions {
-            let index = x * height + y;
-            let value = fluid[index];
-            if value == 0 {
-                continue;
-            }
-            let below_index = index - 1;
-            if fluid[below_index] == 0 && !solid[below_index] {
-                fluid[index] = 0;
-                fluid[below_index] = value;
-                moved += 1;
-                continue;
-            }
-            let right_index = (x + 1) * height + y;
-            let left_index = (x - 1) * height + y;
-            let right = fluid[right_index] == 0 && !solid[right_index];
-            let left = fluid[left_index] == 0 && !solid[left_index];
-            let target = if right && left {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                Some(if seed >> 31 != 0 {
-                    right_index
+                let bit = pending.trailing_zeros();
+                // Cells below `bit` in this word are behind the sweep for this step.
+                done |= (2u64 << bit).wrapping_sub(1);
+                let index = base + bit as usize;
+                let value = fluid[index];
+                let below_index = index - 1;
+                let destination = if free(&fluid, below_index) {
+                    moved += 1;
+                    below_index
                 } else {
-                    left_index
-                })
-            } else if right {
-                Some(right_index)
-            } else if left {
-                Some(left_index)
-            } else {
-                None
-            };
-            if let Some(target) = target {
-                fluid[target] = value;
+                    let right_index = index + height;
+                    let left_index = index - height;
+                    let right = free(&fluid, right_index);
+                    let left = free(&fluid, left_index);
+                    if right && left {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        if seed >> 31 != 0 {
+                            right_index
+                        } else {
+                            left_index
+                        }
+                    } else if right {
+                        right_index
+                    } else if left {
+                        left_index
+                    } else {
+                        clear(&mut awake, index);
+                        continue;
+                    }
+                };
                 fluid[index] = 0;
+                fluid[destination] = value;
+                clear(&mut occupied, index);
+                clear(&mut awake, index);
+                if interior(destination) {
+                    set(&mut occupied, destination);
+                    set(&mut awake, destination);
+                }
+                for neighbour in [index + 1, index - height, index + height] {
+                    set(&mut awake, neighbour);
+                }
             }
         }
         quiet = if moved == 0 { quiet + 1 } else { 0 };
@@ -1910,6 +2021,14 @@ fn build_liquid_textures(
         return Ok(None);
     }
     let texture_png = |key: &str| textures?.get(key)?.png.as_deref();
+    // Liquids often share a texture (L4: one 770×514 PNG used three times); decode once.
+    let mut decoded: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+    let mut load = |png: &str, warnings: &mut Vec<String>| {
+        decoded
+            .entry(png.to_owned())
+            .or_insert_with(|| load_liquid_image(export, png, warnings))
+            .clone()
+    };
     let mut layers = Vec::with_capacity(7);
     for (index, liquid) in liquids.iter().enumerate().take(7) {
         let material = liquid.material.as_ref().and_then(|key| materials.get(key));
@@ -1918,7 +2037,7 @@ fn build_liquid_textures(
         let pixels = key
             .as_deref()
             .and_then(texture_png)
-            .and_then(|png| load_liquid_image(export, png, warnings))
+            .and_then(|png| load(png, warnings))
             .or_else(|| {
                 let color = liquid_color(export, liquid, warnings);
                 let rgba = [
@@ -1938,7 +2057,7 @@ fn build_liquid_textures(
         .filter_map(|key| materials.get(key))
         .find_map(|material| material_texture_by_name(Some(material), "LIQUIDCIRCLE"))
         .and_then(|key| texture_png(&key))
-        .and_then(|png| load_liquid_image(export, png, warnings))
+        .and_then(|png| load(png, warnings))
         .unwrap_or_else(|| vec![255; 256 * 256 * 4]);
     Ok(Some(LiquidTextures {
         layers,
@@ -2786,6 +2905,106 @@ mod tests {
                 .iter()
                 .any(|object| object.group == "players")
         );
+    }
+
+    /// The full-grid-scan implementation `settle_fluid` replaced; kept to pin parity.
+    fn settle_fluid_reference(
+        mut fluid: Vec<u8>,
+        solid: &[bool],
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let width = width as usize;
+        let height = height as usize;
+        if width < 4 || height < 4 {
+            return fluid;
+        }
+        let mut seed = 0x1234_5678u32;
+        let mut quiet = 0u32;
+        for _ in 0..600 {
+            let mut moved = 0u32;
+            let mut positions = Vec::new();
+            for x in 1..width - 2 {
+                for y in 1..height - 2 {
+                    let index = x * height + y;
+                    if fluid[index] != 0 {
+                        positions.push((x, y));
+                    }
+                }
+            }
+            for (x, y) in positions {
+                let index = x * height + y;
+                let value = fluid[index];
+                if value == 0 {
+                    continue;
+                }
+                let below_index = index - 1;
+                if fluid[below_index] == 0 && !solid[below_index] {
+                    fluid[index] = 0;
+                    fluid[below_index] = value;
+                    moved += 1;
+                    continue;
+                }
+                let right_index = (x + 1) * height + y;
+                let left_index = (x - 1) * height + y;
+                let right = fluid[right_index] == 0 && !solid[right_index];
+                let left = fluid[left_index] == 0 && !solid[left_index];
+                let target = if right && left {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    Some(if seed >> 31 != 0 {
+                        right_index
+                    } else {
+                        left_index
+                    })
+                } else if right {
+                    Some(right_index)
+                } else if left {
+                    Some(left_index)
+                } else {
+                    None
+                };
+                if let Some(target) = target {
+                    fluid[target] = value;
+                    fluid[index] = 0;
+                }
+            }
+            quiet = if moved == 0 { quiet + 1 } else { 0 };
+            if quiet >= 20 {
+                break;
+            }
+        }
+        fluid
+    }
+
+    #[test]
+    fn settling_matches_full_scan_reference() {
+        let (width, height) = (37usize, 29usize);
+        let mut seed = 0x9e37_79b9u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        // Sparse to dense solids and liquid, so falls, sloshing and blocked pools all occur.
+        for (solid_pct, fluid_pct) in [(0, 10), (0, 60), (10, 40), (30, 30), (5, 80)] {
+            for _ in 0..40 {
+                let mut fluid = vec![0u8; width * height];
+                let mut solid = vec![false; width * height];
+                for index in 0..width * height {
+                    let roll = random() % 100;
+                    if roll < solid_pct {
+                        solid[index] = true;
+                    } else if roll < solid_pct + fluid_pct {
+                        fluid[index] = (random() % 3 + 1) as u8;
+                    }
+                }
+                assert_eq!(
+                    settle_fluid(fluid.clone(), &solid, width as u32, height as u32),
+                    settle_fluid_reference(fluid, &solid, width as u32, height as u32)
+                );
+            }
+        }
     }
 
     #[test]

@@ -360,25 +360,17 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let base_atlas = image::RgbaImage::from_raw(
-            atlas_size.width,
-            atlas_size.height,
-            scene.atlas_pixels.clone(),
-        )
-        .expect("atlas dimensions match its pixel buffer");
+        // Each mip level is a 2×2 box filter of the previous one. Resizing every level
+        // from the base image with a Triangle filter cost ~290 ms natively for L4's
+        // 2048² atlas (more in wasm); the chained box filter is a few milliseconds.
+        let mut previous: Option<(Vec<u8>, u32, u32)> = None;
         for level in 0..mip_level_count {
             let width = (atlas_size.width >> level).max(1);
             let height = (atlas_size.height >> level).max(1);
-            let image = if level == 0 {
-                base_atlas.clone()
-            } else {
-                image::imageops::resize(
-                    &base_atlas,
-                    width,
-                    height,
-                    image::imageops::FilterType::Triangle,
-                )
-            };
+            let next = previous.as_ref().map(|(pixels, src_width, src_height)| {
+                downsample_rgba(pixels, *src_width, *src_height, width, height)
+            });
+            let pixels = next.as_deref().unwrap_or(&scene.atlas_pixels);
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &atlas,
@@ -386,7 +378,7 @@ impl Renderer {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                image.as_raw(),
+                pixels,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(width * 4),
@@ -398,6 +390,13 @@ impl Renderer {
                     depth_or_array_layers: 1,
                 },
             );
+            if level + 1 < mip_level_count {
+                previous = Some((
+                    next.unwrap_or_else(|| scene.atlas_pixels.clone()),
+                    width,
+                    height,
+                ));
+            }
         }
         let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2672,6 +2671,38 @@ impl Renderer {
     }
 }
 
+/// Halve an RGBA8 image with a 2×2 box filter (edge texels clamp for odd sizes).
+fn downsample_rgba(
+    src: &[u8],
+    src_width: u32,
+    src_height: u32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let (src_width, src_height) = (src_width as usize, src_height as usize);
+    let mut out = vec![0u8; width as usize * height as usize * 4];
+    for y in 0..height as usize {
+        let y0 = (2 * y).min(src_height - 1);
+        let y1 = (2 * y + 1).min(src_height - 1);
+        for x in 0..width as usize {
+            let x0 = (2 * x).min(src_width - 1);
+            let x1 = (2 * x + 1).min(src_width - 1);
+            let texels = [
+                (y0 * src_width + x0) * 4,
+                (y0 * src_width + x1) * 4,
+                (y1 * src_width + x0) * 4,
+                (y1 * src_width + x1) * 4,
+            ];
+            let target = (y * width as usize + x) * 4;
+            for channel in 0..4 {
+                let sum: u32 = texels.iter().map(|t| u32::from(src[t + channel])).sum();
+                out[target + channel] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    out
+}
+
 fn create_map_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -3037,4 +3068,27 @@ fn view_matrix(camera: &ViewCamera) -> [[f32; 4]; 4] {
         [0.0, 0.0, 1.0, 0.0],
         [-camera.center[0] * sx, -camera.center[1] * sy, 0.0, 1.0],
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::downsample_rgba;
+
+    #[test]
+    fn downsampling_averages_two_by_two_blocks() {
+        // 2×2 → 1×1: per-channel rounded mean.
+        let src = [
+            0, 10, 255, 255, 1, 20, 255, 255, //
+            2, 30, 0, 0, 4, 41, 0, 1,
+        ];
+        assert_eq!(downsample_rgba(&src, 2, 2, 1, 1), vec![2, 25, 128, 128]);
+    }
+
+    #[test]
+    fn downsampling_clamps_odd_edges() {
+        // 3×1 → 1×1 reads columns 0 and 1; 1×3 → 1×1 reads rows 0 and 1 (clamped x).
+        let row = [100, 0, 0, 0, 200, 0, 0, 0, 9, 9, 9, 9];
+        assert_eq!(downsample_rgba(&row, 3, 1, 1, 1), vec![150, 0, 0, 0]);
+        assert_eq!(downsample_rgba(&row, 1, 3, 1, 1), vec![150, 0, 0, 0]);
+    }
 }

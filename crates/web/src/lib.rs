@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use cu_world_map_core::{Export, GroupRegistry};
-use cu_world_map_render::scene::{SceneStats, build_scene};
+use cu_world_map_render::scene::{SceneStats, build_scene, build_scene_profiled};
 use cu_world_map_render::{Renderer, ViewCamera};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -12,6 +12,12 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen(start)]
 pub fn start() {
     console_error_panic_hook::set_once();
+}
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn performance_now() -> f64;
 }
 
 #[wasm_bindgen]
@@ -42,6 +48,19 @@ impl CuExport {
     #[wasm_bindgen(js_name = "summary")]
     pub fn summary(&self) -> Result<JsValue, JsValue> {
         serde_wasm_bindgen::to_value(self.inner.summary()).map_err(to_js)
+    }
+
+    /// Build the scene without a GPU and return per-phase timings in milliseconds.
+    /// Diagnostic only: the scene is dropped afterwards.
+    #[wasm_bindgen(js_name = "profileScene")]
+    pub fn profile_scene(&self) -> Result<JsValue, JsValue> {
+        let (_, phases) =
+            build_scene_profiled(&self.inner, &self.groups, &performance_now).map_err(to_js)?;
+        let phases: Vec<(String, f64)> = phases
+            .into_iter()
+            .map(|(phase, ms)| (phase.to_owned(), ms))
+            .collect();
+        serde_wasm_bindgen::to_value(&phases).map_err(to_js)
     }
 
     #[wasm_bindgen(js_name = "createViewer")]

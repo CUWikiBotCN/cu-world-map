@@ -15,7 +15,7 @@ pub mod visibility;
 
 pub use camera::ViewCamera;
 pub use renderer::Renderer;
-pub use scene::{Scene, SceneError, SceneStats, build_scene};
+pub use scene::{Scene, SceneError, ScenePhases, SceneStats, build_scene, build_scene_profiled};
 
 #[cfg(test)]
 mod shader_tests {
