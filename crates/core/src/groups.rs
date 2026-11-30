@@ -308,6 +308,10 @@ mod tests {
             "players"
         );
         assert_eq!(
+            registry.classify(&facts(false, "player", "Body", &[])),
+            "players"
+        );
+        assert_eq!(
             registry.classify(&facts(false, "world", "sandvinerope", &["Climbable"])),
             "plants"
         );

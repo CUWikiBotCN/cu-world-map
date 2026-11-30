@@ -9,18 +9,24 @@ let groupConfig: Promise<string> | null = null
 export interface LoadedExport {
   handle: CuExport
   summary: ExportSummary
+  groupWarning?: string
 }
 
 /** The group rules are deployed as data, so editing them needs no wasm rebuild. */
 async function loadGroupConfig(): Promise<string> {
   groupConfig ??= fetch(`${import.meta.env.BASE_URL}config/object-groups.json`, {
     cache: 'no-cache',
-  }).then(async (response) => {
-    if (!response.ok) {
-      throw new Error(`无法读取分类配置 config/object-groups.json（HTTP ${response.status}）`)
-    }
-    return response.text()
   })
+    .then(async (response) => {
+      if (!response.ok) {
+        throw new Error(`无法读取分类配置 config/object-groups.json（HTTP ${response.status}）`)
+      }
+      return response.text()
+    })
+    .catch((cause) => {
+      groupConfig = null
+      throw cause
+    })
   return groupConfig
 }
 
@@ -29,13 +35,30 @@ export async function loadExport(bytes: Uint8Array): Promise<LoadedExport> {
   initialized ??= init()
   await initialized
   const handle = CuExport.openZip(bytes)
+
+  let groupWarning: string | undefined
+  let configText: string | null = null
   try {
-    handle.setGroupConfig(await loadGroupConfig())
+    configText = await loadGroupConfig()
   } catch (cause) {
-    handle.free()
-    throw cause
+    groupWarning = `分类配置加载失败，使用内置规则：${cause instanceof Error ? cause.message : String(cause)}`
+    console.warn(groupWarning)
   }
-  return { handle, summary: handle.summary() as ExportSummary }
+
+  if (configText !== null) {
+    try {
+      handle.setGroupConfig(configText)
+    } catch (cause) {
+      handle.free()
+      throw cause
+    }
+  }
+
+  const summary = handle.summary() as ExportSummary
+  if (groupWarning) {
+    summary.warnings = [...(summary.warnings ?? []), groupWarning]
+  }
+  return { handle, summary, groupWarning }
 }
 
 /** Create the WebGPU renderer for an already opened export. */

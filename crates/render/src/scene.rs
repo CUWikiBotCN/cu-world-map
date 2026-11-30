@@ -180,6 +180,7 @@ pub struct ChunkInstances {
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct TypeMeta {
     pub key: String,
+    pub name: String,
     pub group: String,
 }
 
@@ -1822,26 +1823,31 @@ fn build_type_table(
         let Some(group) = group_for(object.id, &by_id, groups, &mut cache) else {
             continue;
         };
-        groups_by_key
-            .entry(normalize_type_name(&object.base_name))
-            .or_insert(group);
+        let key = format!("{group}/{}", normalize_type_name(&object.base_name));
+        groups_by_key.entry(key).or_insert(group);
     }
 
     let mut types = vec![TypeMeta {
         key: "__always__".to_owned(),
+        name: "__always__".to_owned(),
         group: String::new(),
     }];
     let mut ids = HashMap::new();
     for (index, (key, group)) in groups_by_key.into_iter().enumerate() {
         let id = (index + 1) as u32;
+        let name = key
+            .split_once('/')
+            .map_or(key.as_str(), |(_, name)| name)
+            .to_owned();
         ids.insert(key.clone(), id);
-        types.push(TypeMeta { key, group });
+        types.push(TypeMeta { key, name, group });
     }
     let object_types = objects
         .iter()
         .filter_map(|object| {
-            ids.get(&normalize_type_name(&object.base_name))
-                .map(|id| (object.id, *id))
+            let group = group_for(object.id, &by_id, groups, &mut cache)?;
+            let key = format!("{group}/{}", normalize_type_name(&object.base_name));
+            ids.get(&key).map(|id| (object.id, *id))
         })
         .collect();
     (types, object_types)
@@ -1900,9 +1906,12 @@ fn collect_group_stats(
         if parent_group.as_deref() == Some(group.as_str()) {
             continue;
         }
-        *group_counts.entry(group).or_insert(0) += 1;
+        *group_counts.entry(group.clone()).or_insert(0) += 1;
         *type_counts
-            .entry(normalize_type_name(&object.base_name))
+            .entry(format!(
+                "{group}/{}",
+                normalize_type_name(&object.base_name)
+            ))
             .or_insert(0) += 1;
     }
     (group_counts, type_counts)

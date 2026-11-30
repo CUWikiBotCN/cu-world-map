@@ -82,18 +82,22 @@ mod tests {
         vec![
             TypeMeta {
                 key: "__always__".to_owned(),
+                name: "__always__".to_owned(),
                 group: String::new(),
             },
             TypeMeta {
-                key: "crate".to_owned(),
+                key: "containers/crate".to_owned(),
+                name: "crate".to_owned(),
                 group: "containers".to_owned(),
             },
             TypeMeta {
-                key: "medcrate".to_owned(),
+                key: "containers/medcrate".to_owned(),
+                name: "medcrate".to_owned(),
                 group: "containers".to_owned(),
             },
             TypeMeta {
-                key: "player".to_owned(),
+                key: "players/player".to_owned(),
+                name: "player".to_owned(),
                 group: "players".to_owned(),
             },
         ]
@@ -117,7 +121,9 @@ mod tests {
         assert_eq!(bits[0] & (1 << 3), 1 << 3);
 
         let mut settings = defaults();
-        settings.types.insert("medcrate".to_owned(), false);
+        settings
+            .types
+            .insert("containers/medcrate".to_owned(), false);
         let bits = type_bits(&settings, &types());
         assert_eq!(bits[0] & (1 << 1), 1 << 1);
         assert_eq!(bits[0] & (1 << 2), 0);

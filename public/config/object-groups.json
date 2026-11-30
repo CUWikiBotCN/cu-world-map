@@ -18,6 +18,7 @@
   ],
   "rules": [
     { "group": "players", "when": { "player": true } },
+    { "group": "players", "when": { "category": ["player"] } },
     {
       "group": "plants",
       "when": {
@@ -128,15 +129,12 @@
       "when": {
         "names": [
           "mushroomdropper",
-          "mushroomdropperpayload",
           "skullcrusher",
           "sidestabber",
           "sidestabberflip",
           "spikestabber",
-          "spikestabberspike",
           "coldpuff",
           "soundcannon",
-          "sonargun",
           "coil",
           "spentfuel",
           "wallblood",
@@ -145,8 +143,6 @@
           "gunmine",
           "beartrap",
           "fan",
-          "blade1",
-          "blade2",
           "cactus",
           "barbedwirefence",
           "stalactite",
@@ -157,17 +153,8 @@
           "sawblade",
           "turret",
           "ceilingturret",
-          "ceilingturretupper",
-          "ceilingturretlower",
-          "ceilingturretlights",
           "laserdrone",
-          "head",
-          "armr",
-          "arml",
-          "laser",
-          "bright",
-          "bloodsuckerden",
-          "ligh"
+          "bloodsuckerden"
         ]
       }
     },
