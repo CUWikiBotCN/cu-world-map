@@ -51,7 +51,7 @@ cargo run --release -p cu-world-map-render --example headless -- \
   export.cuwe.zip out.png --width 1024 --height 1024 --center 0 448 --ppu 8
 ```
 
-不传 `--width` / `--height` 时按整层 8 像素每格输出。默认按导出包里的光照、调色和色阶化渲染；`--fullbright` 关闭光照，`--no-post` 关闭调色和色阶化。
+不传 `--width` / `--height` 时按整层 8 像素每格输出。默认按导出包里的光照、泛光、调色和色阶化渲染；`--fullbright` 关闭光照，`--no-post` 关闭泛光、调色和色阶化。
 
 ## 目录
 
@@ -69,7 +69,7 @@ public/        CNAME 等静态文件
 
 `fixtures/synthetic.cuwe.zip` 由插件仓库的 `examples/minimal/make_synthetic.py` 生成，是确定性的合成数据：物块和精灵都由程序画出，不含游戏素材。`fixtures/synthetic-preview.png` 是同一份数据的参考预览。测试不依赖游戏文件。
 
-渲染器用线性色彩空间混合，输出到 sRGB。和 `preview.py` 对照时，液体形状和颜色、房间背景 Tilemap 会有差别：预览器把液体画成一层再混合，忽略其他 Tilemap，并按 sRGB 混合。和私有渲染器对照第 0 层出生点附近 128×128 格：光照 + 调色 + 色阶化、关闭泛光时，中位亮度比 1.00，平均绝对差 2.55/255；开启单级泛光后为 3.19/255。差异主要来自液体纯色、墙洞天空、泛光的形状和体积光的绘制位置。
+渲染器用线性色彩空间混合，输出到 sRGB。和 `preview.py` 对照时，液体形状和颜色、房间背景 Tilemap 会有差别：预览器把液体画成一层再混合，忽略其他 Tilemap，并按 sRGB 混合。和私有渲染器对照第 0 层出生点附近 128×128 格：`--no-post`（仅光照）平均绝对差 2.88/255；光照、泛光、调色和色阶化全开时 3.19/255，中位亮度比 1.00。差异主要来自液体纯色、墙洞天空、泛光的形状和体积光的绘制位置。
 
 参考用的私有渲染器、真实导出包和截图只在本地 `_ref/`，已被 git 忽略，不进入仓库。
 

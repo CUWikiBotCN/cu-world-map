@@ -1285,7 +1285,9 @@ impl Renderer {
             .as_ref()
             .expect("scene target is created above")
             .view;
-        self.render_bloom(encoder, scene_view);
+        if self.post_enabled {
+            self.render_bloom(encoder, scene_view);
+        }
 
         self.queue.write_buffer(
             &self.post_uniform,
@@ -1307,7 +1309,9 @@ impl Renderer {
         );
         // Single-scale approximation: the exported intensity is tuned for the
         // six-mip URP chain, so the one-scale bloom is scaled down to match.
-        let (bloom_scale, bloom_enabled) = if let Some(settings) = &self.bloom_settings {
+        let (bloom_scale, bloom_enabled) = if self.post_enabled
+            && let Some(settings) = &self.bloom_settings
+        {
             (
                 [
                     settings.intensity * settings.tint[0] * 0.25,
