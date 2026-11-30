@@ -103,6 +103,9 @@ pub struct Renderer {
     volume_uniform: wgpu::Buffer,
     _atlas: wgpu::Texture,
     _sampler: wgpu::Sampler,
+    _sampler_pixel: wgpu::Sampler,
+    bind_group_pixel: wgpu::BindGroup,
+    pixel_sampler: bool,
     _falloff: Option<wgpu::Texture>,
     visibility_buffer: wgpu::Buffer,
     visibility_bind_group: wgpu::BindGroup,
@@ -473,6 +476,35 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        let sampler_pixel = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sprite sampler pixel"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let bind_group_pixel = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("map bind group pixel"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler_pixel),
                 },
             ],
         });
@@ -1655,6 +1687,9 @@ impl Renderer {
             volume_uniform: volume_uniform_buffer,
             _atlas: atlas,
             _sampler: sampler,
+            _sampler_pixel: sampler_pixel,
+            bind_group_pixel,
+            pixel_sampler: false,
             _falloff: falloff_texture,
             visibility_buffer,
             visibility_bind_group,
@@ -1756,6 +1791,7 @@ impl Renderer {
         self.post_bloom = settings.post.bloom;
         self.post_posterize = settings.post.posterize;
         self.post_bloom_scale = settings.post.bloom_intensity;
+        self.pixel_sampler = settings.minification == cu_world_map_core::Minification::Pixel;
         self.post_steps = settings
             .post
             .posterize_steps
@@ -1855,9 +1891,17 @@ impl Renderer {
         self.category_mask = u32::from(world) | (u32::from(player) << 1) | (u32::from(scene) << 2);
     }
 
+    fn atlas_bind_group(&self) -> &wgpu::BindGroup {
+        if self.pixel_sampler {
+            &self.bind_group_pixel
+        } else {
+            &self.bind_group
+        }
+    }
+
     fn bind_map(&self, pass: &mut wgpu::RenderPass<'_>, light_group: &wgpu::BindGroup) {
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(0, self.atlas_bind_group(), &[]);
         pass.set_bind_group(1, light_group, &[]);
         pass.set_bind_group(2, &self.visibility_bind_group, &[]);
         pass.set_bind_group(3, &self.object_visibility_bind_group, &[]);
@@ -1890,7 +1934,7 @@ impl Renderer {
                     )
                 {
                     pass.set_pipeline(&self.wallhole_pipeline);
-                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_bind_group(0, self.atlas_bind_group(), &[]);
                     pass.set_bind_group(1, bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.wallhole_count);
@@ -2571,12 +2615,12 @@ impl Renderer {
             &self.liquid_texture_bind_group,
         ) {
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(0, self.atlas_bind_group(), &[]);
             pass.set_bind_group(1, light_group, &[]);
             pass.set_bind_group(2, textures, &[]);
         } else {
             pass.set_pipeline(&self.liquid_pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(0, self.atlas_bind_group(), &[]);
             pass.set_bind_group(1, light_group, &[]);
         }
         draw_chunk_liquids(&mut pass, chunks, layer_index);
@@ -2595,7 +2639,7 @@ impl Renderer {
         pass.set_bind_group(0, &layer.bind_group, &[]);
         pass.draw(0..3, 0..1);
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(0, self.atlas_bind_group(), &[]);
         pass.set_bind_group(1, light_group, &[]);
         pass.set_bind_group(2, &self.visibility_bind_group, &[]);
         pass.set_bind_group(3, &self.object_visibility_bind_group, &[]);
