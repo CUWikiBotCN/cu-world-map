@@ -3,6 +3,7 @@
 //! Core map drawing uses render pipelines only, so a future WebGL fallback can
 //! reuse the same scene data. Compute shaders, if added, stay optional.
 
+pub mod bloom;
 pub mod camera;
 pub mod grading;
 #[cfg(not(target_arch = "wasm32"))]

@@ -29,6 +29,15 @@ pub struct Renderer {
     post_layout: wgpu::BindGroupLayout,
     post_uniform: wgpu::Buffer,
     post_sampler: wgpu::Sampler,
+    bloom_settings: Option<crate::bloom::BloomSettings>,
+    bloom_prefilter_pipeline: wgpu::RenderPipeline,
+    bloom_blur_pipeline: wgpu::RenderPipeline,
+    bloom_layout: wgpu::BindGroupLayout,
+    bloom_sampler: wgpu::Sampler,
+    bloom: Option<BloomGpu>,
+    dummy_bloom_view: wgpu::TextureView,
+    post_bloom_uniform: wgpu::Buffer,
+    _dummy_bloom_texture: wgpu::Texture,
     post_steps: f32,
     post_brightness: f32,
     grading_size: f32,
@@ -98,7 +107,18 @@ struct SceneTarget {
     height: u32,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
-    bind_group: wgpu::BindGroup,
+}
+
+struct BloomGpu {
+    width: u32,
+    height: u32,
+    _texture_a: wgpu::Texture,
+    view_a: wgpu::TextureView,
+    _texture_b: wgpu::Texture,
+    view_b: wgpu::TextureView,
+    prefilter_uniform: wgpu::Buffer,
+    blur_h_uniform: wgpu::Buffer,
+    blur_v_uniform: wgpu::Buffer,
 }
 
 struct LightMapGpu {
@@ -132,6 +152,29 @@ struct PostUniforms {
     brightness: f32,
     exposure: f32,
     lut_size: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BloomPrefilterUniforms {
+    threshold: f32,
+    knee: f32,
+    clamp: f32,
+    _padding: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BloomBlurUniforms {
+    offset: [f32; 2],
+    _padding: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PostBloomUniforms {
+    scale: [f32; 3],
+    enabled: f32,
 }
 
 #[repr(C)]
@@ -566,6 +609,32 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let post_uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -705,6 +774,115 @@ impl Renderer {
             .lighting
             .as_ref()
             .map_or(0, |lighting| lighting.volumes.len() as u32);
+
+        let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bloom layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let bloom_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("bloom sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let bloom_prefilter_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bloom prefilter shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("bloom_prefilter.wgsl").into()),
+        });
+        let bloom_blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bloom blur shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("bloom_blur.wgsl").into()),
+        });
+        let bloom_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("bloom pipeline layout"),
+                bind_group_layouts: &[Some(&bloom_layout)],
+                immediate_size: 0,
+            });
+        let bloom_prefilter_pipeline = create_fullscreen_pipeline(
+            device,
+            &bloom_pipeline_layout,
+            &bloom_prefilter_shader,
+            SCENE_FORMAT,
+        );
+        let bloom_blur_pipeline = create_fullscreen_pipeline(
+            device,
+            &bloom_pipeline_layout,
+            &bloom_blur_shader,
+            SCENE_FORMAT,
+        );
+        let dummy_bloom_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dummy bloom"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &dummy_bloom_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0, 0, 0, 0],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let dummy_bloom_view =
+            dummy_bloom_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let post_bloom_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("post bloom uniforms"),
+            size: std::mem::size_of::<PostBloomUniforms>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let grading_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("grading sampler"),
@@ -906,6 +1084,15 @@ impl Renderer {
             post_layout,
             post_uniform,
             post_sampler,
+            bloom_settings: scene.bloom,
+            bloom_prefilter_pipeline,
+            bloom_blur_pipeline,
+            bloom_layout,
+            bloom_sampler,
+            bloom: None,
+            dummy_bloom_view,
+            post_bloom_uniform,
+            _dummy_bloom_texture: dummy_bloom_texture,
             post_steps: scene.post.posterize_steps,
             post_brightness: scene.post.brightness,
             grading_size,
@@ -987,6 +1174,7 @@ impl Renderer {
         if width == 0 || height == 0 {
             return;
         }
+        self.ensure_bloom(width, height);
         self.ensure_scene_target(width, height);
 
         let lighting = self.lighting_available && self.lighting_enabled;
@@ -1092,6 +1280,13 @@ impl Renderer {
         }
         drop(pass);
 
+        let scene_view = &self
+            .scene_target
+            .as_ref()
+            .expect("scene target is created above")
+            .view;
+        self.render_bloom(encoder, scene_view);
+
         self.queue.write_buffer(
             &self.post_uniform,
             0,
@@ -1110,6 +1305,70 @@ impl Renderer {
                 },
             }),
         );
+        // Single-scale approximation: the exported intensity is tuned for the
+        // six-mip URP chain, so the one-scale bloom is scaled down to match.
+        let (bloom_scale, bloom_enabled) = if let Some(settings) = &self.bloom_settings {
+            (
+                [
+                    settings.intensity * settings.tint[0] * 0.25,
+                    settings.intensity * settings.tint[1] * 0.25,
+                    settings.intensity * settings.tint[2] * 0.25,
+                ],
+                1.0,
+            )
+        } else {
+            ([0.0, 0.0, 0.0], 0.0)
+        };
+        self.queue.write_buffer(
+            &self.post_bloom_uniform,
+            0,
+            bytemuck::bytes_of(&PostBloomUniforms {
+                scale: bloom_scale,
+                enabled: bloom_enabled,
+            }),
+        );
+        let bloom_view = self
+            .bloom
+            .as_ref()
+            .map_or(&self.dummy_bloom_view, |bloom| &bloom.view_a);
+        let post_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post bind group"),
+            layout: &self.post_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.post_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.post_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.grading_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.grading_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(bloom_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&self.bloom_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.post_bloom_uniform.as_entire_binding(),
+                },
+            ],
+        });
         let post_attachment = Some(wgpu::RenderPassColorAttachment {
             view,
             depth_slice: None,
@@ -1125,16 +1384,201 @@ impl Renderer {
             ..Default::default()
         });
         post_pass.set_pipeline(&self.post_pipeline);
-        post_pass.set_bind_group(
-            0,
-            &self
-                .scene_target
-                .as_ref()
-                .expect("scene target is created above")
-                .bind_group,
-            &[],
-        );
+        post_pass.set_bind_group(0, &post_bind_group, &[]);
         post_pass.draw(0..3, 0..1);
+    }
+
+    fn ensure_bloom(&mut self, width: u32, height: u32) {
+        let Some(settings) = self.bloom_settings else {
+            self.bloom = None;
+            return;
+        };
+        let width = (width / 2).max(1);
+        let height = (height / 2).max(1);
+        if self
+            .bloom
+            .as_ref()
+            .is_some_and(|bloom| bloom.width == width && bloom.height == height)
+        {
+            return;
+        }
+        let make = |label: &str| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let texture_a = make("bloom a");
+        let texture_b = make("bloom b");
+        let view_a = texture_a.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_b = texture_b.create_view(&wgpu::TextureViewDescriptor::default());
+        let prefilter_uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bloom prefilter uniforms"),
+            size: std::mem::size_of::<BloomPrefilterUniforms>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let blur_h_uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bloom blur h uniforms"),
+            size: std::mem::size_of::<BloomBlurUniforms>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let blur_v_uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bloom blur v uniforms"),
+            size: std::mem::size_of::<BloomBlurUniforms>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let spacing = 1.0 + 2.0 * settings.scatter;
+        self.queue.write_buffer(
+            &prefilter_uniform,
+            0,
+            bytemuck::bytes_of(&BloomPrefilterUniforms {
+                threshold: settings.threshold,
+                knee: settings.knee,
+                clamp: settings.clamp,
+                _padding: 0.0,
+            }),
+        );
+        self.queue.write_buffer(
+            &blur_h_uniform,
+            0,
+            bytemuck::bytes_of(&BloomBlurUniforms {
+                offset: [spacing / width as f32, 0.0],
+                _padding: [0.0, 0.0],
+            }),
+        );
+        self.queue.write_buffer(
+            &blur_v_uniform,
+            0,
+            bytemuck::bytes_of(&BloomBlurUniforms {
+                offset: [0.0, spacing / height as f32],
+                _padding: [0.0, 0.0],
+            }),
+        );
+        self.bloom = Some(BloomGpu {
+            width,
+            height,
+            _texture_a: texture_a,
+            view_a,
+            _texture_b: texture_b,
+            view_b,
+            prefilter_uniform,
+            blur_h_uniform,
+            blur_v_uniform,
+        });
+    }
+
+    fn render_bloom(&self, encoder: &mut wgpu::CommandEncoder, scene_view: &wgpu::TextureView) {
+        let Some(bloom) = &self.bloom else {
+            return;
+        };
+        let prefilter_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bloom prefilter bind group"),
+            layout: &self.bloom_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bloom.prefilter_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.bloom_sampler),
+                },
+            ],
+        });
+        let blur_h_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bloom blur h bind group"),
+            layout: &self.bloom_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bloom.blur_h_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&bloom.view_a),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.bloom_sampler),
+                },
+            ],
+        });
+        let blur_v_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bloom blur v bind group"),
+            layout: &self.bloom_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bloom.blur_v_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&bloom.view_b),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.bloom_sampler),
+                },
+            ],
+        });
+        let draw = |encoder: &mut wgpu::CommandEncoder,
+                    view: &wgpu::TextureView,
+                    pipeline: &wgpu::RenderPipeline,
+                    bind_group: &wgpu::BindGroup| {
+            let attachment = Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("bloom pass"),
+                color_attachments: &[attachment],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        };
+        draw(
+            encoder,
+            &bloom.view_a,
+            &self.bloom_prefilter_pipeline,
+            &prefilter_group,
+        );
+        draw(
+            encoder,
+            &bloom.view_b,
+            &self.bloom_blur_pipeline,
+            &blur_h_group,
+        );
+        draw(
+            encoder,
+            &bloom.view_a,
+            &self.bloom_blur_pipeline,
+            &blur_v_group,
+        );
     }
 
     fn ensure_scene_target(&mut self, width: u32, height: u32) {
@@ -1160,38 +1604,11 @@ impl Renderer {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post bind group"),
-            layout: &self.post_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.post_uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.post_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.grading_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.grading_sampler),
-                },
-            ],
-        });
         self.scene_target = Some(SceneTarget {
             width,
             height,
             _texture: texture,
             view,
-            bind_group,
         });
     }
 
@@ -1449,6 +1866,39 @@ fn create_map_pipeline(
             targets: &[Some(wgpu::ColorTargetState {
                 format: target_format,
                 blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_fullscreen_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("fullscreen pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::REPLACE),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

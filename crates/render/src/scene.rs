@@ -93,6 +93,7 @@ pub struct Scene {
     pub liquid_sort: (i64, i64),
     pub lighting: Option<Lighting>,
     pub grading: Option<crate::grading::Grading>,
+    pub bloom: Option<crate::bloom::BloomSettings>,
     pub post: PostSettings,
     pub stats: SceneStats,
     pub warnings: Vec<String>,
@@ -717,12 +718,12 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         .map(|color| color.map_rgb(srgb_to_linear))
         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
 
-    let grading = crate::grading::Grading::from_post_processing(
-        world
-            .render
-            .as_ref()
-            .and_then(|render| render.post_processing.as_ref()),
-    );
+    let post_processing = world
+        .render
+        .as_ref()
+        .and_then(|render| render.post_processing.as_ref());
+    let grading = crate::grading::Grading::from_post_processing(post_processing);
+    let bloom = crate::bloom::BloomSettings::from_post_processing(post_processing);
     let post = world
         .render
         .as_ref()
@@ -787,6 +788,7 @@ pub fn build_scene(export: &Export) -> Result<Scene, SceneError> {
         liquid_sort,
         lighting,
         grading,
+        bloom,
         post,
         stats,
         warnings,

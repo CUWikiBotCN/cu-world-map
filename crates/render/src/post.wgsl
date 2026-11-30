@@ -10,6 +10,14 @@ struct PostUniforms {
 @group(0) @binding(2) var scene_sampler: sampler;
 @group(0) @binding(3) var lut_texture: texture_3d<f32>;
 @group(0) @binding(4) var lut_sampler: sampler;
+@group(0) @binding(5) var bloom_texture: texture_2d<f32>;
+@group(0) @binding(6) var bloom_sampler: sampler;
+@group(0) @binding(7) var<uniform> bloom: BloomUniforms;
+
+struct BloomUniforms {
+    scale: vec3<f32>,
+    enabled: f32,
+};
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -33,6 +41,9 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var color = textureSample(scene_texture, scene_sampler, in.uv).rgb;
+    if (bloom.enabled > 0.5) {
+        color += textureSample(bloom_texture, bloom_sampler, in.uv).rgb * bloom.scale;
+    }
     if (post.lut_size > 0.5) {
         let exposed = clamp(color * post.exposure, vec3<f32>(0.0), vec3<f32>(1.0));
         let coordinate = (exposed * (post.lut_size - 1.0) + vec3<f32>(0.5)) / post.lut_size;
