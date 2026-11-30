@@ -3086,6 +3086,8 @@ fn read_bytes(export: &Export, path: &str) -> Result<Vec<u8>, SceneError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::visibility::{object_bits, type_bits};
+    use cu_world_map_core::ViewSettings;
 
     const SYNTHETIC: &[u8] = include_bytes!("../../../fixtures/synthetic.cuwe.zip");
 
@@ -3116,6 +3118,36 @@ mod tests {
         assert!(scene.stats.type_counts.contains_key("background/chunk"));
         assert!(scene.stats.type_counts.contains_key("players/experiment"));
         assert!(scene.stats.type_counts.keys().all(|key| key.contains('/')));
+        assert!(scene.objects.iter().any(|object| object.raw_id == 1020));
+        assert_eq!(scene.objects.len(), 29);
+
+        let player = export
+            .world()
+            .player
+            .as_ref()
+            .and_then(|player| player.get("position"))
+            .and_then(|position| position.as_array())
+            .and_then(|position| {
+                Some([
+                    position.first()?.as_f64()? as f32,
+                    position.get(1)?.as_f64()? as f32,
+                ])
+            })
+            .expect("synthetic player position");
+        let settings = ViewSettings::default();
+        let picked = scene.pick.pick(
+            player[0],
+            player[1],
+            &type_bits(&settings, &scene.types),
+            &object_bits(&settings, &scene.objects, scene.observer_default_hidden),
+        );
+        assert!(picked.block.is_some());
+        assert!(
+            picked
+                .objects
+                .iter()
+                .any(|object| object.group == "players")
+        );
     }
 
     #[test]
