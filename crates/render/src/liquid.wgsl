@@ -8,7 +8,8 @@ struct Uniforms {
 @group(1) @binding(0) var light_map: texture_2d<f32>;
 @group(1) @binding(1) var light_sampler: sampler;
 @group(2) @binding(0) var liquid_textures: texture_2d_array<f32>;
-@group(2) @binding(1) var liquid_sampler: sampler;
+@group(2) @binding(1) var liquid_repeat_sampler: sampler;
+@group(2) @binding(2) var liquid_mirror_sampler: sampler;
 
 struct InstanceIn {
     @location(0) center: vec2<f32>,
@@ -52,19 +53,21 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32, instance: InstanceIn) -> Ve
     return out;
 }
 
-fn wrapped(uv: vec2<f32>, mirror: bool) -> vec2<f32> {
-    if (mirror) {
-        return abs(fract(uv * 0.5) * 2.0 - 1.0);
-    }
-    return fract(uv);
-}
-
 fn sample_liquid(layer: i32, uv: vec2<f32>, mirror: bool) -> vec4<f32> {
-    let coordinate = wrapped(uv, mirror);
+    let coordinate = vec2<f32>(uv.x, 1.0 - uv.y);
+    if (mirror) {
+        return textureSampleLevel(
+            liquid_textures,
+            liquid_mirror_sampler,
+            coordinate,
+            layer,
+            0.0,
+        );
+    }
     return textureSampleLevel(
         liquid_textures,
-        liquid_sampler,
-        vec2<f32>(coordinate.x, 1.0 - coordinate.y),
+        liquid_repeat_sampler,
+        coordinate,
         layer,
         0.0,
     );
@@ -74,7 +77,10 @@ fn sample_liquid(layer: i32, uv: vec2<f32>, mirror: bool) -> vec4<f32> {
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let mask = sample_liquid(7, in.local, true).a;
     let screen_size = max(uniforms.params.yz, vec2<f32>(1.0, 1.0));
-    let screen_uv = in.world / screen_size;
+    let screen_uv = vec2<f32>(
+        in.world.x / screen_size.x,
+        1.0 - in.world.y / screen_size.y,
+    );
     var rgb = vec3<f32>(1.0);
     var alpha = 1.0;
     switch in.kind {
@@ -116,7 +122,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
     rgb *= in.color.rgb;
-    alpha *= in.color.a * mask;
+    alpha *= in.color.a;
+    if (in.kind < 5u) {
+        alpha *= mask;
+    }
     let span = max(uniforms.light_rect.zw - uniforms.light_rect.xy, vec2<f32>(1e-6, 1e-6));
     let light_uv = vec2<f32>(
         (in.world.x - uniforms.light_rect.x) / span.x,

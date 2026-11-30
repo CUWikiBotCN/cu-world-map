@@ -520,6 +520,12 @@ impl Renderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
                 ],
             });
         let (liquid_shader_pipeline, liquid_texture_bind_group, liquid_texture) =
@@ -597,14 +603,24 @@ impl Renderer {
                     dimension: Some(wgpu::TextureViewDimension::D2Array),
                     ..Default::default()
                 });
-                let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                    label: Some("liquid texture sampler"),
+                let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("liquid repeat sampler"),
                     mag_filter: wgpu::FilterMode::Linear,
                     min_filter: wgpu::FilterMode::Linear,
                     mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-                    address_mode_u: wgpu::AddressMode::ClampToEdge,
-                    address_mode_v: wgpu::AddressMode::ClampToEdge,
-                    address_mode_w: wgpu::AddressMode::ClampToEdge,
+                    address_mode_u: wgpu::AddressMode::Repeat,
+                    address_mode_v: wgpu::AddressMode::Repeat,
+                    address_mode_w: wgpu::AddressMode::Repeat,
+                    ..Default::default()
+                });
+                let mirror_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("liquid mirror sampler"),
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                    address_mode_u: wgpu::AddressMode::MirrorRepeat,
+                    address_mode_v: wgpu::AddressMode::MirrorRepeat,
+                    address_mode_w: wgpu::AddressMode::MirrorRepeat,
                     ..Default::default()
                 });
                 let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -617,7 +633,11 @@ impl Renderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&sampler),
+                            resource: wgpu::BindingResource::Sampler(&repeat_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&mirror_sampler),
                         },
                     ],
                 });
