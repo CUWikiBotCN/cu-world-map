@@ -236,6 +236,16 @@ impl MapViewer {
         self.renderer.set_lighting(enabled);
     }
 
+    #[wasm_bindgen(js_name = setShadowLift)]
+    pub fn set_shadow_lift(&mut self, enabled: bool) {
+        self.renderer.set_shadow_lift(enabled);
+    }
+
+    #[wasm_bindgen(js_name = setLayers)]
+    pub fn set_layers(&mut self, backgrounds: bool, liquids: bool, objects: bool) {
+        self.renderer.set_layers(backgrounds, liquids, objects);
+    }
+
     #[wasm_bindgen(js_name = lightingAvailable)]
     pub fn lighting_available(&self) -> bool {
         self.renderer.lighting_available()

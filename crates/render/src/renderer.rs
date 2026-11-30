@@ -50,6 +50,10 @@ pub struct Renderer {
     grading_size: f32,
     grading_exposure: f32,
     post_enabled: bool,
+    shadow_lift: f32,
+    show_backgrounds: bool,
+    show_liquids: bool,
+    show_objects: bool,
     grading_sampler: wgpu::Sampler,
     grading_view: wgpu::TextureView,
     _grading_texture: Option<wgpu::Texture>,
@@ -159,6 +163,8 @@ struct PostUniforms {
     brightness: f32,
     exposure: f32,
     lut_size: f32,
+    lift: f32,
+    _padding: [f32; 3],
 }
 
 #[repr(C)]
@@ -1244,6 +1250,10 @@ impl Renderer {
             grading_size,
             grading_exposure,
             post_enabled: true,
+            shadow_lift: 0.0,
+            show_backgrounds: true,
+            show_liquids: true,
+            show_objects: true,
             grading_sampler,
             grading_view,
             _grading_texture: grading_texture,
@@ -1309,6 +1319,16 @@ impl Renderer {
         self.post_enabled = enabled;
     }
 
+    pub fn set_shadow_lift(&mut self, enabled: bool) {
+        self.shadow_lift = if enabled { 0.6 } else { 0.0 };
+    }
+
+    pub fn set_layers(&mut self, backgrounds: bool, liquids: bool, objects: bool) {
+        self.show_backgrounds = backgrounds;
+        self.show_liquids = liquids;
+        self.show_objects = objects;
+    }
+
     pub fn draw(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1367,7 +1387,7 @@ impl Renderer {
             &self.white_light_bind_group
         };
 
-        if self.has_liquids {
+        if self.has_liquids && self.show_liquids {
             self.draw_liquid_layer(encoder, &visible, light_group);
         }
 
@@ -1396,7 +1416,9 @@ impl Renderer {
         pass.set_vertex_buffer(0, self.backdrop.slice(..));
         pass.draw(0..6, 0..1);
 
-        draw_buffer(&mut pass, self.backgrounds.as_ref(), self.background_count);
+        if self.show_backgrounds {
+            draw_buffer(&mut pass, self.backgrounds.as_ref(), self.background_count);
+        }
         if self.wallhole_count > 0
             && let (Some(bind_group), Some(instances)) = (
                 self.wallhole_bind_group.as_ref(),
@@ -1412,15 +1434,19 @@ impl Renderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_bind_group(1, light_group, &[]);
         }
-        draw_buffer(&mut pass, self.below.as_ref(), self.below_count);
-        if !self.liquid_above_blocks {
+        if self.show_objects {
+            draw_buffer(&mut pass, self.below.as_ref(), self.below_count);
+        }
+        if self.show_liquids && !self.liquid_above_blocks {
             self.blit_liquids(&mut pass, light_group);
         }
         draw_chunk_blocks(&mut pass, &visible);
-        if self.liquid_above_blocks {
+        if self.show_liquids && self.liquid_above_blocks {
             self.blit_liquids(&mut pass, light_group);
         }
-        draw_buffer(&mut pass, self.above.as_ref(), self.above_count);
+        if self.show_objects {
+            draw_buffer(&mut pass, self.above.as_ref(), self.above_count);
+        }
         if lighting && self.volume_count > 0 {
             self.draw_volume_lights(&mut pass);
         }
@@ -1451,6 +1477,12 @@ impl Renderer {
                 } else {
                     0.0
                 },
+                lift: if self.post_enabled {
+                    self.shadow_lift
+                } else {
+                    0.0
+                },
+                _padding: [0.0; 3],
             }),
         );
         // Single-scale approximation: the exported intensity is tuned for the

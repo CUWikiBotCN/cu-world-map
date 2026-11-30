@@ -13,6 +13,10 @@ let dropActive = $state(false)
 let webgpu = $state<'checking' | 'available' | 'missing'>('checking')
 let viewerBusy = $state(false)
 let viewerError = $state('')
+let backgroundsOn = $state(true)
+let liquidsOn = $state(true)
+let objectsOn = $state(true)
+let liftOn = $state(false)
 let stats = $state<ViewerStats | null>(null)
 let dragging = $state(false)
 let fileInput: HTMLInputElement
@@ -131,6 +135,12 @@ async function startViewer(handle: CuExport) {
     element.width = width
     element.height = height
     viewer = await createViewer(handle, element, width, height)
+    backgroundsOn = true
+    liquidsOn = true
+    objectsOn = true
+    liftOn = false
+    viewer.setLayers(true, true, true)
+    viewer.setShadowLift(false)
     viewer.focusCamera()
     resizeObserver = new ResizeObserver(onResize)
     resizeObserver.observe(host)
@@ -268,6 +278,53 @@ function toggleLighting() {
   dirty = true
 }
 
+function applyLayers() {
+  viewer?.setLayers(backgroundsOn, liquidsOn, objectsOn)
+  dirty = true
+}
+
+function toggleBackgrounds() {
+  backgroundsOn = !backgroundsOn
+  applyLayers()
+}
+
+function toggleLiquids() {
+  liquidsOn = !liquidsOn
+  applyLayers()
+}
+
+function toggleObjects() {
+  objectsOn = !objectsOn
+  applyLayers()
+}
+
+function toggleLift() {
+  liftOn = !liftOn
+  viewer?.setShadowLift(liftOn)
+  dirty = true
+}
+
+async function savePng() {
+  if (!viewer || !canvas || !summary) return
+  try {
+    viewer.draw()
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas?.toBlob((value) => {
+        if (value) resolve(value)
+        else reject(new Error('浏览器没有返回 PNG'))
+      }, 'image/png')
+    })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `cu-layer-${summary.layer.index}.png`
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch (cause) {
+    viewerError = errorText(cause)
+  }
+}
+
 function errorText(cause: unknown): string {
   if (typeof cause === 'string') return cause
   if (cause instanceof Error) return cause.message
@@ -356,6 +413,32 @@ function layerKind(s: ExportSummary): string {
             {/if}
             <button type="button" onclick={openPicker}>换文件</button>
           </div>
+        </div>
+        <div class="map-tools" aria-label="地图显示选项">
+          <span>图层</span>
+          <button
+            type="button"
+            class:off={!backgroundsOn}
+            aria-pressed={backgroundsOn}
+            onclick={toggleBackgrounds}>背景</button
+          >
+          <button
+            type="button"
+            class:off={!liquidsOn}
+            aria-pressed={liquidsOn}
+            onclick={toggleLiquids}>液体</button
+          >
+          <button
+            type="button"
+            class:off={!objectsOn}
+            aria-pressed={objectsOn}
+            onclick={toggleObjects}>摆件</button
+          >
+          <span class="divider"></span>
+          <button type="button" class:on={liftOn} aria-pressed={liftOn} onclick={toggleLift}>
+            提亮
+          </button>
+          <button type="button" onclick={savePng}>存图</button>
         </div>
         <div class="map-hud">
           {#if stats}
@@ -702,6 +785,59 @@ function layerKind(s: ExportSummary): string {
     color: var(--accent);
   }
 
+  .map-tools {
+    position: absolute;
+    right: 0.75rem;
+    bottom: 0.75rem;
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.32rem 0.42rem;
+    border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+    border-radius: 9px;
+    color: var(--muted);
+    background: rgb(7 11 14 / 82%);
+    font-size: 0.74rem;
+    backdrop-filter: blur(6px);
+  }
+
+  .map-tools > span:first-child {
+    padding: 0 0.2rem;
+  }
+
+  .map-tools .divider {
+    width: 1px;
+    height: 1rem;
+    margin: 0 0.15rem;
+    background: var(--border);
+  }
+
+  .map-tools button {
+    padding: 0.22rem 0.45rem;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    color: var(--text);
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .map-tools button:hover {
+    border-color: var(--border);
+    color: var(--accent);
+  }
+
+  .map-tools button.off {
+    color: var(--muted);
+    text-decoration: line-through;
+  }
+
+  .map-tools button.on {
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    color: var(--accent);
+    background: var(--accent-dim);
+  }
+
   .map-hud {
     position: absolute;
     bottom: 0.75rem;
@@ -1018,6 +1154,15 @@ function layerKind(s: ExportSummary): string {
 
     .map-actions button {
       padding: 0.3rem 0.5rem;
+    }
+
+    .map-tools {
+      right: 0.5rem;
+      bottom: 0.5rem;
+    }
+
+    .map-tools > span:first-child {
+      display: none;
     }
   }
 </style>
