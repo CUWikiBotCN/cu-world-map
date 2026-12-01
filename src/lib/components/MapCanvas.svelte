@@ -1,0 +1,611 @@
+<script lang="ts">
+import { untrack } from 'svelte'
+import type { ExportSummary, ViewerStats } from '../../types'
+import { createViewer, type MapViewer } from '../export'
+import { formatBytes, formatCount } from '../format'
+import type { ViewSettings } from '../generated/ViewSettings'
+import type { SceneParts } from '../scene-wire'
+import {
+  bindViewSettingsApplier,
+  FULLBRIGHT_AMBIENT_BOOST,
+  updateViewSettings,
+  viewSettings,
+} from '../stores/view-settings.svelte'
+import ZoomControls from './ZoomControls.svelte'
+
+let {
+  scene,
+  sceneVersion,
+  summary,
+  startedAt,
+  onPick,
+  onStarted,
+  error = '',
+}: {
+  scene: SceneParts | null
+  sceneVersion: number
+  summary: ExportSummary
+  startedAt: number
+  onPick: () => void
+  onStarted: () => void
+  error?: string
+} = $props()
+
+let canvas = $state<HTMLCanvasElement | null>(null)
+let viewer: MapViewer | null = null
+let ready = $state(false)
+let running = false
+let frame = 0
+let dirty = true
+let stats = $state<ViewerStats | null>(null)
+let viewerError = $state('')
+let worldOn = $state(true)
+let playerOn = $state(true)
+let sceneOn = $state(true)
+let dragging = $state(false)
+let resizeObserver: ResizeObserver | null = null
+let pointerId: number | null = null
+let lastPointer: [number, number] = [0, 0]
+let lastStatsAt = 0
+let firstFrameStart: number | null = null
+let startedVersion = -1
+
+let displayError = $derived(error || viewerError)
+
+$effect(() => {
+  bindViewSettingsApplier(applyViewSettings)
+  return () => bindViewSettingsApplier(null)
+})
+
+$effect(() => {
+  const version = sceneVersion
+  if (version === startedVersion) return
+  const parts = untrack(() => scene)
+  if (!parts) return
+  startedVersion = version
+  let cancelled = false
+  void start(parts, () => cancelled)
+  return () => {
+    cancelled = true
+    stopViewer()
+  }
+})
+
+async function start(parts: SceneParts, isCancelled: () => boolean) {
+  const element = canvas
+  const host = element?.parentElement
+  if (!element || !host) {
+    viewerError = '地图画布没有挂载'
+    onStarted()
+    return
+  }
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  const rect = host.getBoundingClientRect()
+  const width = Math.max(1, Math.round(rect.width * dpr))
+  const height = Math.max(1, Math.round(rect.height * dpr))
+  element.width = width
+  element.height = height
+
+  try {
+    const created = await createViewer(parts, element, width, height)
+    if (isCancelled()) {
+      created.free()
+      return
+    }
+    viewer = created
+    ready = true
+    worldOn = true
+    playerOn = true
+    sceneOn = true
+    resizeObserver = new ResizeObserver(onResize)
+    resizeObserver.observe(host)
+    onResize()
+    applyViewSettings()
+    applyCategoryLayers()
+    viewer.focusCamera()
+    running = true
+    dirty = true
+    lastStatsAt = 0
+    stats = viewer.stats() as ViewerStats
+    firstFrameStart = startedAt || null
+    frame = requestAnimationFrame(loop)
+    onStarted()
+  } catch (cause) {
+    if (!isCancelled()) {
+      viewerError = errorText(cause)
+      onStarted()
+    }
+  }
+}
+
+function stopViewer() {
+  running = false
+  if (frame) cancelAnimationFrame(frame)
+  frame = 0
+  firstFrameStart = null
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  if (viewer) {
+    try {
+      viewer.free()
+    } catch {
+      // Already freed by a reload.
+    }
+    viewer = null
+  }
+  ready = false
+  stats = null
+  pointerId = null
+  dragging = false
+}
+
+function onResize() {
+  const host = canvas?.parentElement
+  if (!viewer || !canvas || !host) return
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  const rect = host.getBoundingClientRect()
+  const width = Math.max(1, Math.round(rect.width * dpr))
+  const height = Math.max(1, Math.round(rect.height * dpr))
+  if (width === canvas.width && height === canvas.height) return
+  canvas.width = width
+  canvas.height = height
+  viewer.resize(width, height)
+  dirty = true
+}
+
+function loop(time: number) {
+  if (!running) return
+  if (dirty && viewer) {
+    dirty = false
+    try {
+      const drawStart = firstFrameStart === null ? 0 : performance.now()
+      viewer.draw()
+      if (firstFrameStart !== null) {
+        const end = performance.now()
+        performance.measure('cu.viewer.firstDraw', { start: drawStart, end })
+        performance.measure('cu.export.firstFrame', { start: firstFrameStart, end })
+        firstFrameStart = null
+      }
+      if (time - lastStatsAt > 500) {
+        stats = viewer.stats() as ViewerStats
+        lastStatsAt = time
+      }
+    } catch (cause) {
+      viewerError = errorText(cause)
+    }
+  }
+  frame = requestAnimationFrame(loop)
+}
+
+function mapInput(node: HTMLCanvasElement) {
+  const wheel = (event: WheelEvent) => {
+    if (!viewer) return
+    event.preventDefault()
+    const rect = node.getBoundingClientRect()
+    const scale = node.width / Math.max(rect.width, 1)
+    const factor = Math.exp(-event.deltaY * 0.0015)
+    viewer.zoomAt(factor, (event.clientX - rect.left) * scale, (event.clientY - rect.top) * scale)
+    dirty = true
+  }
+  node.addEventListener('wheel', wheel, { passive: false })
+  return {
+    destroy() {
+      node.removeEventListener('wheel', wheel)
+    },
+  }
+}
+
+function onPointerDown(event: PointerEvent) {
+  if (!viewer || !canvas || event.button !== 0) return
+  event.preventDefault()
+  pointerId = event.pointerId
+  lastPointer = [event.clientX, event.clientY]
+  dragging = true
+  canvas.setPointerCapture(event.pointerId)
+}
+
+function onPointerMove(event: PointerEvent) {
+  if (!viewer || !canvas || pointerId !== event.pointerId) return
+  const rect = canvas.getBoundingClientRect()
+  const scale = canvas.width / Math.max(rect.width, 1)
+  const dx = (event.clientX - lastPointer[0]) * scale
+  const dy = (event.clientY - lastPointer[1]) * scale
+  lastPointer = [event.clientX, event.clientY]
+  viewer.pan(dx, dy)
+  dirty = true
+}
+
+function onPointerUp(event: PointerEvent) {
+  if (pointerId !== event.pointerId) return
+  pointerId = null
+  dragging = false
+  if (canvas?.hasPointerCapture(event.pointerId)) {
+    canvas.releasePointerCapture(event.pointerId)
+  }
+}
+
+function onDoubleClick(event: MouseEvent) {
+  if (!viewer || !canvas) return
+  const rect = canvas.getBoundingClientRect()
+  const scale = canvas.width / Math.max(rect.width, 1)
+  viewer.zoomAt(2, (event.clientX - rect.left) * scale, (event.clientY - rect.top) * scale)
+  dirty = true
+}
+
+function fit() {
+  viewer?.fit()
+  dirty = true
+}
+
+function focusCamera() {
+  viewer?.focusCamera()
+  dirty = true
+}
+
+// wasm-bindgen cannot read Svelte 5 $state proxies (Reflect/serde drop fields);
+// always pass a plain snapshot across the boundary.
+function applyViewSettings(settings: ViewSettings = $state.snapshot(viewSettings) as ViewSettings) {
+  if (!viewer) return
+  viewer.apply(settings)
+  dirty = true
+}
+
+function applyCategoryLayers() {
+  viewer?.setLayers(worldOn, playerOn, sceneOn)
+  dirty = true
+}
+
+function toggleLighting() {
+  if (!viewer) return
+  updateViewSettings((settings) => {
+    settings.lighting = settings.lighting === 'game' ? 'unlit' : 'game'
+  })
+}
+
+function toggleBackgrounds() {
+  updateViewSettings((settings) => {
+    settings.backgroundWalls = !settings.backgroundWalls
+  })
+}
+
+function toggleLiquids() {
+  updateViewSettings((settings) => {
+    settings.liquids.enabled = !settings.liquids.enabled
+  })
+}
+
+function toggleWorld() {
+  worldOn = !worldOn
+  applyCategoryLayers()
+}
+
+function togglePlayer() {
+  playerOn = !playerOn
+  applyCategoryLayers()
+}
+
+function toggleScene() {
+  sceneOn = !sceneOn
+  applyCategoryLayers()
+}
+
+function toggleFullbright() {
+  updateViewSettings((settings) => {
+    settings.ambientBoost =
+      settings.ambientBoost >= FULLBRIGHT_AMBIENT_BOOST ? 0 : FULLBRIGHT_AMBIENT_BOOST
+  })
+}
+
+async function savePng() {
+  if (!viewer || !canvas || !summary) return
+  try {
+    viewer.draw()
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas?.toBlob((value) => {
+        if (value) resolve(value)
+        else reject(new Error('浏览器没有返回 PNG'))
+      }, 'image/png')
+    })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `cu-layer-${summary.layer.index}.png`
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch (cause) {
+    viewerError = errorText(cause)
+  }
+}
+
+function errorText(cause: unknown): string {
+  if (typeof cause === 'string') return cause
+  if (cause instanceof Error) return cause.message
+  return String(cause)
+}
+
+function layerKind(s: ExportSummary): string {
+  return s.layer.override && s.layer.override !== 'None' ? s.layer.override : '标准地层'
+}
+</script>
+
+<section class="map-shell">
+  <div class="map-frame">
+    <canvas
+      bind:this={canvas}
+      use:mapInput
+      class:dragging
+      aria-label="地层地图，可拖动平移和缩放"
+      onpointerdown={onPointerDown}
+      onpointermove={onPointerMove}
+      onpointerup={onPointerUp}
+      onpointercancel={onPointerUp}
+      ondblclick={onDoubleClick}
+    ></canvas>
+    <div class="map-topbar">
+      <div class="map-heading">
+        <span class="eyebrow">第 {summary.layer.index} 层 · {layerKind(summary)}</span>
+        <strong>{summary.layer.title}</strong>
+      </div>
+      <ZoomControls
+        lightingAvailable={stats?.lighting_available ?? false}
+        lighting={viewSettings.lighting}
+        onFocus={focusCamera}
+        onFit={fit}
+        onToggleLighting={toggleLighting}
+        onPick={onPick}
+      />
+    </div>
+    <div class="map-tools" aria-label="地图显示选项">
+      <span>图层</span>
+      <button
+        type="button"
+        class:off={!viewSettings.backgroundWalls}
+        aria-pressed={viewSettings.backgroundWalls}
+        onclick={toggleBackgrounds}>背景</button
+      >
+      <button
+        type="button"
+        class:off={!viewSettings.liquids.enabled}
+        aria-pressed={viewSettings.liquids.enabled}
+        onclick={toggleLiquids}>液体</button
+      >
+      <button
+        type="button"
+        class:off={!worldOn}
+        aria-pressed={worldOn}
+        title="导出里的 Unity world 分类"
+        onclick={toggleWorld}>世界</button
+      >
+      <button
+        type="button"
+        class:off={!playerOn}
+        aria-pressed={playerOn}
+        title="导出里的 Unity player 分类"
+        onclick={togglePlayer}>玩家</button
+      >
+      <button
+        type="button"
+        class:off={!sceneOn}
+        aria-pressed={sceneOn}
+        title="导出里的 Unity scene 分类"
+        onclick={toggleScene}>场景</button
+      >
+      <span class="divider"></span>
+      {#if stats?.lighting_available}
+        <button
+          type="button"
+          class:on={viewSettings.ambientBoost >= FULLBRIGHT_AMBIENT_BOOST}
+          aria-pressed={viewSettings.ambientBoost >= FULLBRIGHT_AMBIENT_BOOST}
+          title={`游戏 fullbright：环境光 +${FULLBRIGHT_AMBIENT_BOOST}，点光源保留`}
+          onclick={toggleFullbright}>提亮</button
+        >
+      {/if}
+      <button type="button" onclick={savePng}>存图</button>
+    </div>
+    <div class="map-hud">
+      {#if stats}
+        <span>{stats.visible_chunks}/{stats.chunk_total} 区块</span>
+        <span>{stats.pixels_per_unit.toFixed(2)} px/格</span>
+        <span>{formatCount(stats.scene.block_instances)} 物块</span>
+        <span>wasm {formatBytes(stats.wasm_memory_bytes)}</span>
+        {#if stats.lighting_available}
+          <span>{viewSettings.lighting === 'game' ? '光照' : '无光照'}</span>
+        {/if}
+      {:else}
+        <span>准备地图…</span>
+      {/if}
+    </div>
+    {#if !ready && !displayError}
+      <div class="map-overlay">正在准备地图…</div>
+    {/if}
+    {#if displayError}
+      <div class="map-overlay error">{displayError}</div>
+    {/if}
+  </div>
+  <p class="map-hint">
+    拖动平移，滚轮或双击缩放。换文件可直接把 .cuwe.zip 拖进窗口；文件只在本地读取，不会上传。
+  </p>
+</section>
+
+<style>
+  .map-shell {
+    margin-top: 0.2rem;
+  }
+
+  .map-frame {
+    position: relative;
+    height: clamp(420px, 68vh, 900px);
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    background: #070b0e;
+  }
+
+  .map-frame :global(canvas) {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+    touch-action: none;
+  }
+
+  .map-frame :global(canvas.dragging) {
+    cursor: grabbing;
+  }
+
+  .map-topbar {
+    position: absolute;
+    top: 0.8rem;
+    right: 0.8rem;
+    left: 0.8rem;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.8rem;
+    pointer-events: none;
+  }
+
+  .map-heading {
+    display: grid;
+    gap: 0.1rem;
+    padding: 0.5rem 0.7rem;
+    border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+    border-radius: 12px;
+    background: rgb(7 11 14 / 76%);
+    backdrop-filter: blur(6px);
+  }
+
+  .map-heading strong {
+    font-size: 1.05rem;
+  }
+
+  .eyebrow {
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.78rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .map-tools {
+    position: absolute;
+    right: 0.75rem;
+    bottom: 0.75rem;
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.32rem 0.42rem;
+    border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+    border-radius: 9px;
+    color: var(--muted);
+    background: rgb(7 11 14 / 82%);
+    font-size: 0.74rem;
+    backdrop-filter: blur(6px);
+  }
+
+  .map-tools > span:first-child {
+    padding: 0 0.2rem;
+  }
+
+  .map-tools .divider {
+    width: 1px;
+    height: 1rem;
+    margin: 0 0.15rem;
+    background: var(--border);
+  }
+
+  .map-tools button {
+    padding: 0.22rem 0.45rem;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    color: var(--text);
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .map-tools button:hover {
+    border-color: var(--border);
+    color: var(--accent);
+  }
+
+  .map-tools button.off {
+    color: var(--muted);
+    text-decoration: line-through;
+  }
+
+  .map-tools button.on {
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    color: var(--accent);
+    background: var(--accent-dim);
+  }
+
+  .map-hud {
+    position: absolute;
+    bottom: 0.75rem;
+    left: 0.75rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem 0.7rem;
+    padding: 0.4rem 0.6rem;
+    border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+    border-radius: 9px;
+    color: var(--muted);
+    background: rgb(7 11 14 / 72%);
+    font-family: ui-monospace, 'Cascadia Code', monospace;
+    font-size: 0.74rem;
+    pointer-events: none;
+  }
+
+  .map-overlay {
+    position: absolute;
+    inset: 50% auto auto 50%;
+    transform: translate(-50%, -50%);
+    padding: 0.55rem 0.8rem;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    color: var(--text);
+    background: rgb(7 11 14 / 88%);
+    font-size: 0.86rem;
+    white-space: nowrap;
+  }
+
+  .map-overlay.error {
+    max-width: min(80%, 34rem);
+    border-color: color-mix(in srgb, var(--error) 45%, transparent);
+    color: var(--error);
+    white-space: normal;
+  }
+
+  .map-hint {
+    margin: 0.6rem 0 0;
+    color: var(--muted);
+    font-size: 0.8rem;
+  }
+
+  @media (max-width: 760px) {
+    .map-frame {
+      height: clamp(360px, 58vh, 640px);
+    }
+
+    .map-topbar {
+      top: 0.5rem;
+      right: 0.5rem;
+      left: 0.5rem;
+    }
+
+    .map-heading {
+      padding: 0.4rem 0.55rem;
+    }
+
+    .map-tools {
+      right: 0.5rem;
+      bottom: 0.5rem;
+    }
+
+    .map-tools > span:first-child {
+      display: none;
+    }
+  }
+</style>
