@@ -5,16 +5,22 @@ import { createViewer, type MapViewer } from '../export'
 import { formatBytes, formatCount } from '../format'
 import type { ViewSettings } from '../generated/ViewSettings'
 import { objectGroupLabel, objectTypeLabel } from '../object-labels'
+import {
+  currentLayoutMode,
+  type InspectorTab,
+  type LayoutMode,
+  watchLayoutMode,
+} from '../panel-layout'
 import type { SceneParts } from '../scene-wire'
 import {
   bindViewSettingsApplier,
-  FULLBRIGHT_AMBIENT_BOOST,
   updateViewSettings,
   viewSettings,
 } from '../stores/view-settings.svelte'
 import { zh } from '../strings/zh'
 import DisplayPanel from './DisplayPanel.svelte'
 import Inspector from './Inspector.svelte'
+import MapPanels from './MapPanels.svelte'
 import SaveImageDialog from './SaveImageDialog.svelte'
 import SyncCellDetails from './SyncCellDetails.svelte'
 import ZoomControls from './ZoomControls.svelte'
@@ -23,6 +29,8 @@ let {
   scene,
   sceneVersion,
   summary,
+  fileName,
+  fileSize,
   startedAt,
   onPick,
   onStarted,
@@ -34,6 +42,8 @@ let {
   scene: SceneParts | null
   sceneVersion: number
   summary: ExportSummary
+  fileName: string
+  fileSize: number
   startedAt: number
   onPick: () => void
   onStarted: () => void
@@ -59,7 +69,10 @@ let objectQuery = $state('')
 function showSearchMatches(keys: string[]) {
   if (viewer?.setSearchTypes(keys)) dirty = true
 }
-let panel = $state<'display' | 'inspector' | null>(null)
+let mode = $state<LayoutMode>(currentLayoutMode())
+let panels = $state<ReturnType<typeof MapPanels>>()
+let topbarHeight = $state(44)
+let inspectorTab = $state<InspectorTab>('layer')
 let selection = $state<PickResult | null>(null)
 let dragging = $state(false)
 let resizeObserver: ResizeObserver | null = null
@@ -81,10 +94,20 @@ let firstFrameStart: number | null = null
 let startedVersion = -1
 
 let displayError = $derived(error || viewerError)
+let overrideKind = $derived(
+  summary.layer.override && summary.layer.override !== 'None' ? summary.layer.override : null,
+)
 
 $effect(() => {
   bindViewSettingsApplier(applyViewSettings)
   return () => bindViewSettingsApplier(null)
+})
+
+// Panels float over the canvas, so a mode change never resizes it; only the window size does.
+$effect(() => {
+  return watchLayoutMode((next) => {
+    mode = next
+  })
 })
 
 $effect(() => {
@@ -342,7 +365,7 @@ function pickAt(event: PointerEvent) {
   const rect = canvas.getBoundingClientRect()
   try {
     selection = pickCanvasPoint(event.clientX - rect.left, event.clientY - rect.top, rect)
-    panel = 'inspector'
+    panels?.showSelection()
   } catch (cause) {
     viewerError = errorText(cause)
   }
@@ -369,6 +392,14 @@ function focusCamera() {
   dirty = true
 }
 
+/** Rail +/−: zoom about the canvas centre with the same viewer call as the wheel. */
+function zoomBy(factor: number) {
+  clearHover()
+  if (!viewer || !canvas) return
+  viewer.zoomAt(factor, canvas.width / 2, canvas.height / 2)
+  dirty = true
+}
+
 // wasm-bindgen cannot read Svelte 5 $state proxies (Reflect/serde drop fields);
 // always pass a plain snapshot across the boundary.
 function applyViewSettings(settings: ViewSettings = $state.snapshot(viewSettings) as ViewSettings) {
@@ -379,29 +410,15 @@ function applyViewSettings(settings: ViewSettings = $state.snapshot(viewSettings
   dirty = true
 }
 
+function openInspector(tab: InspectorTab) {
+  inspectorTab = tab
+  panels?.openInspector()
+}
+
 function toggleLighting() {
   if (!viewer) return
   updateViewSettings((settings) => {
     settings.lighting = settings.lighting === 'game' ? 'unlit' : 'game'
-  })
-}
-
-function toggleBackgrounds() {
-  updateViewSettings((settings) => {
-    settings.backgroundWalls = !settings.backgroundWalls
-  })
-}
-
-function toggleLiquids() {
-  updateViewSettings((settings) => {
-    settings.liquids.enabled = !settings.liquids.enabled
-  })
-}
-
-function toggleFullbright() {
-  updateViewSettings((settings) => {
-    settings.ambientBoost =
-      settings.ambientBoost >= FULLBRIGHT_AMBIENT_BOOST ? 0 : FULLBRIGHT_AMBIENT_BOOST
   })
 }
 
@@ -439,8 +456,7 @@ function layerKind(s: ExportSummary): string {
 }
 </script>
 
-<section class="map-shell">
-  <div class="map-frame">
+<section class="map-frame" style:--topbar-h={`${topbarHeight}px`}>
     <canvas
       bind:this={canvas}
       use:mapInput
@@ -472,59 +488,98 @@ function layerKind(s: ExportSummary): string {
         {/if}
       </div>
     {/if}
-    <div class="map-topbar">
-      <div class="map-heading">
-        <span class="eyebrow">{zh.map.layerPrefix} {summary.layer.index} {zh.map.layerSuffix} · {layerKind(summary)}</span>
-        <strong>{summary.layer.title}</strong>
-      </div>
-      <ZoomControls
-        lightingAvailable={stats?.lighting_available ?? false}
-        lighting={viewSettings.lighting}
-        onFocus={focusCamera}
-        onFit={fit}
-        onToggleLighting={toggleLighting}
-        onPick={onPick}
-      />
-    </div>
-    <div class="map-tools" aria-label={zh.map.toolsLabel}>
-      <span>{zh.map.layers}</span>
+    <!-- One docked band: layer plate (opens 本层), warnings (opens 数据), lighting, file, export. -->
+    <header class="map-band" data-mode={mode} bind:offsetHeight={topbarHeight}>
       <button
         type="button"
-        class:off={!viewSettings.backgroundWalls}
-        aria-pressed={viewSettings.backgroundWalls}
-        onclick={toggleBackgrounds}>{zh.map.background}</button
+        class="plate"
+        aria-controls="map-panel-inspector"
+        title={`${zh.map.layerPrefix} ${summary.layer.index} ${zh.map.layerSuffix} · ${layerKind(summary)} · ${summary.layer.title} — ${zh.panels.openLayer}`}
+        onclick={() => openInspector('layer')}
       >
-      <button
-        type="button"
-        class:off={!viewSettings.liquids.enabled}
-        aria-pressed={viewSettings.liquids.enabled}
-        onclick={toggleLiquids}>{zh.map.liquids}</button
-      >
-      <span class="divider"></span>
-      <button
-        type="button"
-        class:on={panel === 'display'}
-        aria-pressed={panel === 'display'}
-        onclick={() => (panel = panel === 'display' ? null : 'display')}>{zh.display.title}</button
-      >
-      <button
-        type="button"
-        class:on={panel === 'inspector'}
-        aria-pressed={panel === 'inspector'}
-        onclick={() => (panel = panel === 'inspector' ? null : 'inspector')}>{zh.inspector.title}</button
-      >
-      <span class="divider"></span>
-      {#if stats?.lighting_available}
+        <span class="plate-kicker">
+          <span>{zh.map.layerPrefix} {summary.layer.index} {zh.map.layerSuffix}</span>
+          {#if overrideKind}
+            <span class="kind override">{overrideKind}</span>
+          {:else if mode !== 'portrait'}
+            <span class="kind">{zh.map.standardLayer}</span>
+          {/if}
+          <span class="chevron" aria-hidden="true">▾</span>
+        </span>
+        <span class="plate-name">{summary.layer.title}</span>
+      </button>
+      {#if summary.warnings.length}
         <button
           type="button"
-          class:on={viewSettings.ambientBoost >= FULLBRIGHT_AMBIENT_BOOST}
-          aria-pressed={viewSettings.ambientBoost >= FULLBRIGHT_AMBIENT_BOOST}
-          title={`${zh.map.fullbright.beforeBoost}${FULLBRIGHT_AMBIENT_BOOST}${zh.map.fullbright.afterBoost}`}
-          onclick={toggleFullbright}>{zh.map.fullbright.label}</button
+          class="band-warning"
+          aria-controls="map-panel-inspector"
+          aria-label={`${summary.warnings.length} ${zh.summary.warningCountSuffix}`}
+          title={`${summary.warnings.length} ${zh.summary.warningCountSuffix}`}
+          onclick={() => openInspector('data')}
         >
+          <span aria-hidden="true">⚠ {summary.warnings.length}</span>
+        </button>
       {/if}
-      <button bind:this={saveButton} type="button" disabled={!ready || rebuilding} onclick={openSaveDialog}>{zh.map.savePng}</button>
-    </div>
+      <div class="band-tools">
+        {#if stats?.lighting_available}
+          <button
+            type="button"
+            class="tool toggle"
+            aria-pressed={viewSettings.lighting === 'game'}
+            title={viewSettings.lighting === 'game' ? zh.inspector.gameLighting : zh.inspector.fullbright}
+            onclick={toggleLighting}>{zh.map.lighting}</button
+          >
+          <span class="band-rule" aria-hidden="true"></span>
+        {/if}
+        <button
+          type="button"
+          class="tool"
+          aria-label={zh.map.openFile}
+          title={zh.map.openFile}
+          onclick={onPick}>{mode === 'portrait' ? zh.map.openFileShort : zh.map.openFile}</button
+        >
+        <button
+          bind:this={saveButton}
+          type="button"
+          class="tool save"
+          aria-label={zh.map.savePng}
+          title={zh.map.savePng}
+          disabled={!ready || rebuilding}
+          onclick={openSaveDialog}>{mode === 'portrait' ? zh.map.savePngShort : zh.map.savePng}</button
+        >
+      </div>
+    </header>
+    {#snippet displayContent()}
+      {#if stats}
+        <DisplayPanel
+          {stats}
+          bind:query={objectQuery}
+          onSearch={showSearchMatches}
+          client={summary.multiplayer?.role === 'client'}
+        />
+      {:else}
+        <p class="panel-placeholder">{displayError || zh.map.preparing}</p>
+      {/if}
+    {/snippet}
+    {#snippet inspectorContent()}
+      <Inspector {summary} {stats} {selection} {fileName} {fileSize} bind:selectedTab={inspectorTab} />
+    {/snippet}
+    {#snippet railContent()}
+      <ZoomControls
+        orientation={mode === 'portrait' ? 'horizontal' : 'vertical'}
+        onZoomIn={() => zoomBy(1.5)}
+        onZoomOut={() => zoomBy(1 / 1.5)}
+        onFit={fit}
+        onFocus={focusCamera}
+      />
+    {/snippet}
+    <MapPanels
+      bind:this={panels}
+      {mode}
+      display={displayContent}
+      inspector={inspectorContent}
+      rail={railContent}
+    />
     {#if imageDialog && viewer}
       <SaveImageDialog
         {viewer}
@@ -534,35 +589,34 @@ function layerKind(s: ExportSummary): string {
         onClose={() => closeSaveDialog(true)}
       />
     {/if}
-    <div class="map-hud">
-      {#if stats}
-        <span>{stats.visible_chunks}/{stats.chunk_total} {zh.summary.fields.chunks}</span>
-        <span>{stats.pixels_per_unit.toFixed(2)} px/{zh.map.tileUnit}</span>
-        <span>{formatCount(stats.scene.block_instances)} {zh.map.blockUnit}</span>
-        <span>wasm {formatBytes(stats.wasm_memory_bytes)}</span>
-        {#if stats.lighting_available}
-          <span>{viewSettings.lighting === 'game' ? zh.map.lighting : zh.map.unlit}</span>
+    <footer class="map-status">
+      <div class="map-hud">
+        {#if stats}
+          <span>{stats.pixels_per_unit.toFixed(2)} px/{zh.map.tileUnit}</span>
+          {#if stats.lighting_available}
+            <span>{viewSettings.lighting === 'game' ? zh.map.lighting : zh.map.unlit}</span>
+          {/if}
+          {#if mode === 'wide'}
+            <span>{stats.visible_chunks}/{stats.chunk_total} {zh.summary.fields.chunks}</span>
+            <span>{formatCount(stats.scene.block_instances)} {zh.map.blockUnit}</span>
+            <span>wasm {formatBytes(stats.wasm_memory_bytes)}</span>
+          {/if}
+        {:else}
+          <span>{zh.map.preparing}</span>
         {/if}
-      {:else}
-        <span>{zh.map.preparing}</span>
-      {/if}
-    </div>
+      </div>
+      <span class="source">
+        {#if mode === 'wide'}{zh.status.notice}{/if}
+        <a href="https://github.com/Werewolf-Wu/cu-world-map" target="_blank" rel="noreferrer">
+          {zh.status.sourceAndLicense}
+        </a>
+      </span>
+    </footer>
     {#if !ready && !displayError}
       <div class="map-overlay">{zh.map.preparingOverlay}</div>
     {/if}
     {#if displayError}
       <div class="map-overlay error">{displayError}</div>
-    {/if}
-    {#if panel === 'display' && stats}
-      <DisplayPanel
-        {stats}
-        bind:query={objectQuery}
-        onSearch={showSearchMatches}
-        client={summary.multiplayer?.role === 'client'}
-        onClose={() => (panel = null)}
-      />
-    {:else if panel === 'inspector'}
-      <Inspector {summary} {stats} {selection} onClose={() => (panel = null)} />
     {/if}
     {#if rebuilding}
       <div class="map-overlay rebuild">
@@ -572,22 +626,29 @@ function layerKind(s: ExportSummary): string {
     {:else if rebuildError}
       <div class="map-overlay rebuild error" role="alert">{rebuildError}</div>
     {/if}
-  </div>
-  <p class="map-hint">{zh.map.hint}</p>
 </section>
 
 <style>
-  .map-shell {
-    margin-top: 0.2rem;
-  }
-
+  /* The map fills the window; every panel floats over it, so opening one never resizes the canvas.
+     Opened-map tokens ("dark editing desk") are scoped here so the opening page keeps its palette;
+     the panels and the save dialog inherit them. */
   .map-frame {
-    position: relative;
-    height: clamp(420px, 68vh, 900px);
+    --bg: #11110f;
+    --surface: #191916;
+    --surface-2: #24231f;
+    --text: #eeeae2;
+    --muted: #aaa69c;
+    --accent: #e0a84a;
+    --accent-dim: #3c3221;
+    --border: #454139;
+    --status-h: 30px;
+    /* Panels dock flush under the band. */
+    --top: var(--topbar-h, 52px);
+    position: fixed;
+    inset: 0;
     overflow: hidden;
-    border: 1px solid var(--border);
-    border-radius: 18px;
-    background: #070b0e;
+    color: var(--text);
+    background: var(--bg);
   }
 
   .map-frame :global(canvas) {
@@ -614,8 +675,9 @@ function layerKind(s: ExportSummary): string {
     padding: 0.45rem 0.65rem;
     transform: translate(var(--tooltip-x), var(--tooltip-y));
     border: 1px solid var(--border);
-    border-radius: 8px;
-    background: rgb(7 11 14 / 94%);
+    border-radius: 4px;
+    background: var(--surface);
+    box-shadow: 0 6px 18px rgb(0 0 0 / 40%);
     color: var(--text);
     font-size: 0.8rem;
     overflow-wrap: anywhere;
@@ -625,108 +687,246 @@ function layerKind(s: ExportSummary): string {
   .map-tooltip.leftward { --tooltip-x: calc(-100% - 12px); }
   .map-tooltip.upward { --tooltip-y: calc(-100% - 12px); }
 
-  .map-topbar {
+  /* Top band: one docked strip, hairline-divided, no floating pills. */
+  .map-band {
     position: absolute;
-    top: 0.8rem;
-    right: 0.8rem;
-    left: 0.8rem;
+    top: 0;
+    right: 0;
+    left: 0;
+    z-index: 6;
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 0.8rem;
-    pointer-events: none;
+    align-items: stretch;
+    min-height: 52px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
   }
 
-  .map-heading {
-    display: grid;
-    gap: 0.1rem;
-    padding: 0.5rem 0.7rem;
-    border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
-    border-radius: 12px;
-    background: rgb(7 11 14 / 76%);
-    backdrop-filter: blur(6px);
-  }
-
-  .map-heading strong {
-    font-size: 1.05rem;
-  }
-
-  .eyebrow {
-    margin: 0;
-    color: var(--muted);
-    font-size: 0.78rem;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-  }
-
-  .map-tools {
-    position: absolute;
-    right: 0.75rem;
-    bottom: 0.75rem;
+  /* Editorial plate: small tracked layer number over the prominent layer name. */
+  .plate {
     display: flex;
-    align-items: center;
-    gap: 0.3rem;
-    padding: 0.32rem 0.42rem;
-    border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
-    border-radius: 9px;
-    color: var(--muted);
-    background: rgb(7 11 14 / 82%);
-    font-size: 0.74rem;
-    backdrop-filter: blur(6px);
-  }
-
-  .map-tools > span:first-child {
-    padding: 0 0.2rem;
-  }
-
-  .map-tools .divider {
-    width: 1px;
-    height: 1rem;
-    margin: 0 0.15rem;
-    background: var(--border);
-  }
-
-  .map-tools button {
-    padding: 0.22rem 0.45rem;
-    border: 1px solid transparent;
-    border-radius: 6px;
+    flex: 0 1 auto;
+    flex-direction: column;
+    justify-content: center;
+    gap: 1px;
+    min-width: 0;
+    max-width: 34rem;
+    padding: 6px 18px 7px 16px;
+    border: 0;
+    border-right: 1px solid var(--border);
     color: var(--text);
     background: transparent;
-    font: inherit;
+    text-align: left;
     cursor: pointer;
   }
 
-  .map-tools button:hover {
-    border-color: var(--border);
+  .plate:hover {
+    background: var(--surface);
+  }
+
+  .plate-kicker {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    color: var(--muted);
+    font-size: 0.7rem;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.14em;
+    white-space: nowrap;
+  }
+
+  .kind::before {
+    margin-right: 0.45rem;
+    content: '·';
+  }
+
+  .kind.override {
     color: var(--accent);
   }
 
-  .map-tools button.off {
-    color: var(--muted);
-    text-decoration: line-through;
+  .chevron {
+    font-size: 0.6rem;
+    letter-spacing: 0;
   }
 
-  .map-tools button.on {
-    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  .plate:hover .chevron {
+    color: var(--accent);
+  }
+
+  .plate-name {
+    overflow: hidden;
+    font-size: 1.12rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    line-height: 1.25;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .band-warning {
+    flex: none;
+    padding: 0 14px;
+    border: 0;
+    border-right: 1px solid var(--border);
+    color: var(--warning);
+    background: transparent;
+    font-size: 0.82rem;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+  }
+
+  .band-warning:hover {
+    background: var(--surface);
+  }
+
+  .band-tools {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+    padding: 0 12px;
+  }
+
+  .band-rule {
+    align-self: stretch;
+    width: 1px;
+    margin: 12px 2px;
+    background: var(--border);
+  }
+
+  .tool {
+    min-height: 34px;
+    padding: 0 14px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text);
+    background: transparent;
+    font-size: 0.8rem;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .tool:hover:not(:disabled) {
+    border-color: var(--muted);
+    background: var(--surface);
+  }
+
+  .toggle {
+    border-color: transparent;
+    color: var(--muted);
+  }
+
+  .toggle[aria-pressed='true'] {
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
     color: var(--accent);
     background: var(--accent-dim);
   }
 
-  .map-hud {
+  /* The one solid action in the band. */
+  .save {
+    border-color: var(--accent);
+    color: #1b1407;
+    background: var(--accent);
+    font-weight: 600;
+  }
+
+  .save:hover:not(:disabled) {
+    border-color: #ecbd6c;
+    background: #ecbd6c;
+  }
+
+  .save:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .map-band button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .map-band .save:focus-visible {
+    outline-color: var(--text);
+    outline-offset: 2px;
+  }
+
+  .map-band[data-mode='portrait'] .plate {
+    flex: 1 1 auto;
+    max-width: none;
+    padding: 6px 12px;
+  }
+
+  .map-band[data-mode='portrait'] .plate-name {
+    font-size: 1rem;
+  }
+
+  .map-band[data-mode='portrait'] .band-warning {
+    padding: 0 10px;
+  }
+
+  .map-band[data-mode='portrait'] .band-tools {
+    gap: 6px;
+    padding: 0 8px;
+  }
+
+  .map-band[data-mode='portrait'] .tool {
+    padding: 0 10px;
+  }
+
+  .map-status {
     position: absolute;
-    bottom: 0.75rem;
-    left: 0.75rem;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 4;
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.3rem 0.7rem;
-    padding: 0.4rem 0.6rem;
-    border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
-    border-radius: 9px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    height: var(--status-h);
+    padding: 0 12px;
+    border-top: 1px solid var(--border);
     color: var(--muted);
-    background: rgb(7 11 14 / 72%);
+    background: var(--bg);
+    font-size: 0.72rem;
+  }
+
+  .map-hud {
+    display: flex;
+    gap: 0.7rem;
+    min-width: 0;
+    overflow: hidden;
     font-family: ui-monospace, 'Cascadia Code', monospace;
-    font-size: 0.74rem;
-    pointer-events: none;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .map-hud span + span {
+    padding-left: 0.7rem;
+    border-left: 1px solid var(--border);
+  }
+
+  .source {
+    flex: none;
+    white-space: nowrap;
+  }
+
+  .source a {
+    color: var(--text);
+    text-decoration-color: var(--border);
+  }
+
+  .source a:hover {
+    color: var(--accent);
+    text-decoration-color: currentColor;
+  }
+
+  .panel-placeholder {
+    margin: 0;
+    padding: 0.8rem;
+    color: var(--muted);
+    font-size: 0.82rem;
   }
 
   .map-overlay {
@@ -735,9 +935,9 @@ function layerKind(s: ExportSummary): string {
     transform: translate(-50%, -50%);
     padding: 0.55rem 0.8rem;
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: 4px;
     color: var(--text);
-    background: rgb(7 11 14 / 88%);
+    background: var(--surface);
     font-size: 0.86rem;
     white-space: nowrap;
   }
@@ -750,7 +950,7 @@ function layerKind(s: ExportSummary): string {
   }
 
   .map-overlay.rebuild {
-    inset: auto auto 3rem 50%;
+    inset: auto auto calc(var(--status-h) + 12px) 50%;
     z-index: 6;
     display: flex;
     align-items: center;
@@ -762,7 +962,7 @@ function layerKind(s: ExportSummary): string {
   .rebuild button {
     padding: 0.18rem 0.45rem;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: 4px;
     color: var(--text);
     background: var(--surface);
     font: inherit;
@@ -770,34 +970,18 @@ function layerKind(s: ExportSummary): string {
     pointer-events: auto;
   }
 
-  .map-hint {
-    margin: 0.6rem 0 0;
-    color: var(--muted);
-    font-size: 0.8rem;
-  }
-
-  @media (max-width: 760px) {
-    .map-frame {
-      height: clamp(360px, 58vh, 640px);
+  @media (pointer: coarse) {
+    .map-band {
+      min-height: 56px;
     }
 
-    .map-topbar {
-      top: 0.5rem;
-      right: 0.5rem;
-      left: 0.5rem;
+    .tool {
+      min-width: 44px;
+      min-height: 44px;
     }
 
-    .map-heading {
-      padding: 0.4rem 0.55rem;
-    }
-
-    .map-tools {
-      right: 0.5rem;
-      bottom: 0.5rem;
-    }
-
-    .map-tools > span:first-child {
-      display: none;
+    .band-warning {
+      min-width: 44px;
     }
   }
 </style>

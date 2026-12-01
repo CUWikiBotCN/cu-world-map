@@ -4,7 +4,6 @@ import DropOverlay from './lib/components/DropOverlay.svelte'
 import MapCanvas from './lib/components/MapCanvas.svelte'
 import OpenDialog from './lib/components/OpenDialog.svelte'
 import StatusBar from './lib/components/StatusBar.svelte'
-import SummaryPanel from './lib/components/SummaryPanel.svelte'
 import TopBar from './lib/components/TopBar.svelte'
 import { dropFiles } from './lib/drop-files'
 import { loadExport } from './lib/export'
@@ -163,6 +162,7 @@ function errorText(cause: unknown): string {
 </script>
 
 <main
+  class:map-mode={summary !== null}
   use:dropFiles={{
     onFile: handleFile,
     onActive: (active) => {
@@ -170,14 +170,14 @@ function errorText(cause: unknown): string {
     },
   }}
 >
-  <TopBar />
-
   {#if summary}
     <MapCanvas
       bind:this={mapCanvas}
       {scene}
       {sceneVersion}
       {summary}
+      {fileName}
+      {fileSize}
       startedAt={viewerStartedAt}
       onPick={openPicker}
       onStarted={handleStarted}
@@ -186,13 +186,13 @@ function errorText(cause: unknown): string {
       {rebuildError}
       onCancelRebuild={cancelRebuild}
     />
-    <SummaryPanel {summary} {fileName} {fileSize} />
   {:else}
+    <TopBar />
     <OpenDialog {busy} {fileName} {dropActive} onPick={openPicker} />
   {/if}
 
   {#if error}
-    <p class="error" role="alert">{error}</p>
+    <p class="error" class:floating={summary !== null} role="alert">{error}</p>
   {/if}
 
   <input
@@ -204,7 +204,9 @@ function errorText(cause: unknown): string {
     onchange={onInput}
   />
 
-  <StatusBar {webgpu} />
+  {#if !summary}
+    <StatusBar {webgpu} />
+  {/if}
 </main>
 
 {#if dropActive}
@@ -218,6 +220,12 @@ function errorText(cause: unknown): string {
     padding: 2rem 0 3rem;
   }
 
+  /* The map is position: fixed and owns its own top bar and status strip. */
+  main.map-mode {
+    width: auto;
+    padding: 0;
+  }
+
   .error {
     margin: 1rem 0 0;
     padding: 0.7rem 0.9rem;
@@ -226,6 +234,18 @@ function errorText(cause: unknown): string {
     color: var(--error);
     background: color-mix(in srgb, var(--error) 10%, transparent);
     font-size: 0.9rem;
+  }
+
+  .error.floating {
+    position: fixed;
+    bottom: calc(32px + 12px);
+    left: 50%;
+    z-index: 20;
+    width: max-content;
+    max-width: min(90vw, 34rem);
+    margin: 0;
+    transform: translateX(-50%);
+    background: rgb(20 10 12 / 94%);
   }
 
   .sr-only {

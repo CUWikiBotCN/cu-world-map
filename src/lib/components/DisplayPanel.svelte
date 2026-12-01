@@ -18,13 +18,11 @@ import { zh } from '../strings/zh'
 
 let {
   stats,
-  onClose,
   client,
   query = $bindable(''),
   onSearch,
 }: {
   stats: ViewerStats
-  onClose: () => void
   client: boolean
   query?: string
   onSearch: (keys: string[]) => void
@@ -150,12 +148,7 @@ function parseColor(value: string): [number, number, number] {
 </script>
 
 <aside class="display-panel" aria-label={zh.display.panelLabel}>
-  <header>
-    <strong>{zh.display.title}</strong>
-    <button type="button" class="close" aria-label={zh.display.closeLabel} onclick={onClose}>×</button>
-  </header>
-
-  <div class="preset-row">
+  <div class="section preset-row">
     <select aria-label={zh.display.preset.label} bind:value={getPresetSelection, selectPreset}>
       {#if presetState.custom}
         <option value="custom" disabled>
@@ -168,39 +161,41 @@ function parseColor(value: string): [number, number, number] {
         <option value={key}>{label}</option>
       {/each}
     </select>
-    <button type="button" onclick={resetViewSettings}>{zh.display.preset.reset}</button>
+    <button type="button" class="text-action" onclick={resetViewSettings}>{zh.display.preset.reset}</button>
   </div>
 
-  <div class="special">
-    {#each specialRows as row (row.id)}
-      <label class="row">
-        <input
-          type="checkbox"
-          checked={row.on}
-          onchange={(event) => toggleSpecial(row.id, event.currentTarget.checked)}
-        />
-        <span>{row.label}</span>
-        <small>{row.count.toLocaleString()}</small>
-      </label>
-    {/each}
-  </div>
+  {#if specialRows.length}
+    <div class="section">
+      {#each specialRows as row (row.id)}
+        <label class="row" class:zero={row.count === 0}>
+          <input
+            type="checkbox"
+            checked={row.on}
+            onchange={(event) => toggleSpecial(row.id, event.currentTarget.checked)}
+          />
+          <span>{row.label}</span>
+          <small>{row.count.toLocaleString()}</small>
+        </label>
+      {/each}
+    </div>
+  {/if}
 
-  <label class="row">
-    <input
-      type="checkbox"
-      checked={viewSettings.objectHover}
-      onchange={(event) =>
-        updateViewSettings((settings) => {
-          settings.objectHover = event.currentTarget.checked
-        })}
-    />
-    <span>{zh.display.objectHover}</span>
-  </label>
+  <div class="section">
+    <label class="row">
+      <input
+        type="checkbox"
+        checked={viewSettings.objectHover}
+        onchange={(event) =>
+          updateViewSettings((settings) => {
+            settings.objectHover = event.currentTarget.checked
+          })}
+      />
+      <span>{zh.display.objectHover}</span>
+    </label>
 
-  {#if client}
-    <div class="source">
-      <div class="group-title">{zh.display.source.title}</div>
-      <label class="field">
+    {#if client}
+      <label class="field source-field">
+        <span>{zh.display.source.title}</span>
         <select
           aria-label={zh.display.source.title}
           value={viewSettings.objectSource}
@@ -214,7 +209,7 @@ function parseColor(value: string): [number, number, number] {
           <option value="hostSynced">{zh.display.source.hostSynced}</option>
         </select>
       </label>
-      <label class="check">
+      <label class="row">
         <input
           type="checkbox"
           checked={viewSettings.hostSyncedOverlay}
@@ -223,28 +218,30 @@ function parseColor(value: string): [number, number, number] {
               settings.hostSyncedOverlay = event.currentTarget.checked
             })}
         />
-        {zh.display.source.overlay}
+        <span>{zh.display.source.overlay}</span>
       </label>
+    {/if}
+  </div>
+
+  <div class="section finder">
+    <input
+      class="search"
+      type="search"
+      placeholder={zh.display.searchPlaceholder}
+      aria-label={zh.display.searchLabel}
+      bind:value={query}
+    />
+    <div class="bulk">
+      <button type="button" class="text-action" onclick={() => setAll(true)}>{zh.display.showAll}</button>
+      <span class="sep" aria-hidden="true">·</span>
+      <button type="button" class="text-action" onclick={() => setAll(false)}>{zh.display.hideAll}</button>
     </div>
-  {/if}
-
-  <input
-    class="search"
-    type="search"
-    placeholder={zh.display.searchPlaceholder}
-    aria-label={zh.display.searchLabel}
-    bind:value={query}
-  />
-
-  <div class="bulk">
-    <button type="button" onclick={() => setAll(true)}>{zh.display.showAll}</button>
-    <button type="button" onclick={() => setAll(false)}>{zh.display.hideAll}</button>
   </div>
 
   <div class="groups">
     {#each filteredGroups as group (group.id)}
       <details open={Boolean(query.trim())}>
-        <summary>
+        <summary class:zero={group.count === 0}>
           <input
             type="checkbox"
             checked={groupOn(group.id)}
@@ -259,7 +256,7 @@ function parseColor(value: string): [number, number, number] {
         <ul>
           {#each group.types as type (type.key)}
             <li>
-              <label class="row">
+              <label class="row" class:zero={type.count === 0}>
                 <input
                   type="checkbox"
                   checked={typeOn(type.key)}
@@ -275,7 +272,7 @@ function parseColor(value: string): [number, number, number] {
     {/each}
 
     <details class="advanced">
-      <summary>{zh.display.advanced.title}</summary>
+      <summary><span>{zh.display.advanced.title}</span></summary>
       <div class="advanced-body">
         <label class="field">
           <span>{zh.display.advanced.ambientBoost}</span>
@@ -516,145 +513,59 @@ function parseColor(value: string): [number, number, number] {
 </aside>
 
 <style>
+  /* Fills the panel slot from MapPanels. The group list scrolls on its own while there is room;
+     on short screens it keeps a minimum height and the whole panel scrolls instead. */
   .display-panel {
-    position: absolute;
-    top: 4.1rem;
-    right: 0.75rem;
-    bottom: 4.1rem;
-    z-index: 5;
+    /* One ledger grid for every row: checkbox | label | count | disclosure. Rows without a
+       chevron keep the empty column so counts line up in a single right-hand column. */
+    --pad: 0.75rem;
+    --gap: 0.55rem;
+    --box: 0.95rem;
+    --chev: 0.7rem;
+    --row-h: 30px;
+    --ledger: var(--box) minmax(0, 1fr) auto var(--chev);
+
     display: flex;
+    flex: 1 1 auto;
     flex-direction: column;
-    width: min(19rem, calc(100% - 1.5rem));
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    background: rgb(7 11 14 / 92%);
-    box-shadow: 0 12px 32px rgb(0 0 0 / 35%);
-    backdrop-filter: blur(8px);
-    overflow: hidden;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    color: var(--text);
+    font-size: 0.8125rem;
+    line-height: 1.35;
+    color-scheme: dark;
   }
 
-  header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0.6rem 0.75rem;
-    border-bottom: 1px solid var(--border);
-    font-size: 0.9rem;
+  .section {
+    padding: 0.35rem var(--pad);
   }
 
-  .close {
-    border: 0;
-    color: var(--muted);
-    background: transparent;
-    font-size: 1.1rem;
-    cursor: pointer;
+  .section + .section,
+  .section + .groups {
+    border-top: 1px solid var(--border);
   }
 
-  .close:hover {
-    color: var(--accent);
-  }
-
+  /* Preset: the select is the primary control here, reset is a quiet text action. */
   .preset-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
-    gap: 0.35rem;
-    padding: 0.4rem 0.6rem;
-    border-bottom: 1px solid var(--border);
+    align-items: center;
+    gap: 0.75rem;
+    padding-block: 0.55rem;
   }
 
-  .special {
-    padding: 0.35rem 0.45rem;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .source {
-    display: grid;
-    gap: 0.35rem;
-    padding: 0.35rem 0.6rem;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .source .field {
-    grid-template-columns: 1fr;
-  }
-
-  .search {
-    margin: 0.5rem 0.6rem 0.35rem;
-    padding: 0.35rem 0.5rem;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    color: var(--text);
-    background: var(--surface);
-    font: inherit;
-    font-size: 0.8rem;
-  }
-
-  .search:focus {
-    outline: 1px solid var(--accent);
-  }
-
-  .bulk {
-    display: flex;
-    gap: 0.35rem;
-    padding: 0 0.6rem 0.4rem;
-  }
-
-  .bulk button {
-    flex: 1;
-  }
-
-  .preset-row button,
-  .bulk button {
-    padding: 0.25rem 0.4rem;
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    color: var(--muted);
-    background: transparent;
-    font-size: 0.75rem;
-    cursor: pointer;
-  }
-
-  .preset-row button:hover,
-  .bulk button:hover {
-    border-color: var(--accent);
-    color: var(--accent);
-  }
-
-  .groups {
-    flex: 1;
-    overflow: auto;
-    padding: 0.2rem 0.45rem 0.6rem;
-  }
-
-  details {
-    border-bottom: 1px solid color-mix(in srgb, var(--border) 45%, transparent);
-  }
-
+  .row,
   summary {
     display: grid;
-    grid-template-columns: auto 1fr auto;
+    grid-template-columns: var(--ledger);
     align-items: center;
-    gap: 0.4rem;
-    padding: 0.38rem 0.15rem;
-    font-size: 0.82rem;
+    column-gap: var(--gap);
+    min-height: var(--row-h);
     cursor: pointer;
-    list-style: none;
   }
 
-  summary::-webkit-details-marker {
-    display: none;
-  }
-
-  summary::before {
-    content: '▸';
-    color: var(--muted);
-    font-size: 0.7rem;
-  }
-
-  details[open] > summary::before {
-    content: '▾';
-  }
-
+  .row span,
   summary span {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -663,147 +574,290 @@ function parseColor(value: string): [number, number, number] {
 
   small {
     color: var(--muted);
-    font-family: ui-monospace, 'Cascadia Code', monospace;
-    font-size: 0.72rem;
+    font-size: 0.75rem;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
   }
 
-  ul {
-    margin: 0 0 0.3rem;
-    padding: 0 0 0 1.25rem;
-    list-style: none;
+  .zero > span {
+    color: var(--muted);
   }
 
-  li .row {
-    padding: 0.2rem 0.15rem;
-    font-size: 0.78rem;
-  }
-
-  .row {
-    display: grid;
-    grid-template-columns: auto 1fr auto;
-    align-items: center;
-    gap: 0.4rem;
-    padding: 0.28rem 0.15rem;
-    font-size: 0.8rem;
-    cursor: pointer;
-  }
-
-  .row span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .zero > small {
+    opacity: 0.55;
   }
 
   input[type='checkbox'] {
+    width: var(--box);
+    height: var(--box);
+    margin: 0;
     accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  /* Search owns the object section; bulk actions are quiet text beneath it. */
+  .finder {
+    display: grid;
+    gap: 0.15rem;
+    padding-block: 0.55rem 0.2rem;
+  }
+
+  .search {
+    height: 32px;
+    padding: 0 0.6rem;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    color: var(--text);
+    background: var(--surface-2);
+    font: inherit;
+  }
+
+  .search::placeholder {
+    color: var(--muted);
+  }
+
+  .search:hover {
+    border-color: var(--border);
+  }
+
+  .search:focus-visible {
+    border-color: var(--accent);
+    outline: none;
   }
 
   input[type='search']::-webkit-search-cancel-button {
-    filter: invert(1);
+    filter: invert(0.8);
   }
 
+  .bulk {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.35rem;
+  }
+
+  .sep {
+    color: var(--border);
+  }
+
+  .text-action {
+    min-height: 28px;
+    padding: 0 0.15rem;
+    border: 0;
+    color: var(--muted);
+    background: transparent;
+    font: inherit;
+    font-size: 0.8125rem;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .text-action:hover {
+    color: var(--accent);
+  }
+
+  .groups {
+    flex: 1 1 auto;
+    min-height: 8rem;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 0 var(--pad) 0.6rem;
+  }
+
+  summary {
+    list-style: none;
+    font-size: 0.875rem;
+    font-weight: 500;
+  }
+
+  summary::-webkit-details-marker {
+    display: none;
+  }
+
+  /* Disclosure sits in the last ledger column, pointing right when closed. */
+  summary::after {
+    content: '';
+    justify-self: center;
+    width: 0.32rem;
+    height: 0.32rem;
+    border-right: 1.5px solid var(--muted);
+    border-bottom: 1.5px solid var(--muted);
+    transform: rotate(-45deg);
+    transition: transform 120ms ease;
+  }
+
+  details[open] > summary::after {
+    transform: rotate(45deg);
+  }
+
+  summary:hover::after {
+    border-color: var(--text);
+  }
+
+  ul {
+    margin: 0 0 0.35rem;
+    /* Type checkboxes line up under the group label, not the group checkbox. */
+    padding: 0 0 0 calc(var(--box) + var(--gap));
+    list-style: none;
+  }
+
+  /* Type rows keep the empty chevron column, so their counts share the group count column. */
+  li .row {
+    --row-h: 28px;
+  }
+
+  /* Advanced: same disclosure row, a section of its own. */
   .advanced {
-    margin-top: 0.4rem;
+    margin: 0.4rem calc(-1 * var(--pad)) 0;
+    padding: 0 var(--pad);
     border-top: 1px solid var(--border);
   }
 
   .advanced > summary {
-    display: flex;
-    gap: 0.3rem;
-    padding: 0.45rem 0.15rem;
-    font-size: 0.82rem;
+    min-height: 36px;
+  }
+
+  .advanced > summary span {
+    grid-column: 1 / 4;
   }
 
   .advanced-body {
     display: grid;
-    gap: 0.4rem;
-    padding: 0.2rem 0.15rem 0.6rem;
+    gap: 0.45rem;
+    padding: 0.1rem 0 0.6rem;
   }
 
   .group-title {
     margin-top: 0.35rem;
+    padding-top: 0.55rem;
+    border-top: 1px solid var(--border);
     color: var(--muted);
-    font-size: 0.72rem;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-size: 0.75rem;
+    letter-spacing: 0.04em;
   }
 
+  /* Settings field: label left, value or control right, slider on its own line. */
   .field {
     display: grid;
-    grid-template-columns: 1fr auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
-    gap: 0.15rem 0.5rem;
-    font-size: 0.79rem;
+    gap: 0.2rem 0.75rem;
   }
 
-  .field span {
-    color: var(--text);
+  .field small {
+    grid-row: 1;
+    grid-column: 2;
   }
 
   .field input[type='range'] {
     grid-column: 1 / -1;
     width: 100%;
+    margin: 0;
     accent-color: var(--accent);
-  }
-
-  .field small {
-    justify-self: end;
   }
 
   .field em {
     grid-column: 1 / -1;
     color: var(--muted);
-    font-size: 0.68rem;
+    font-size: 0.75rem;
     font-style: normal;
   }
 
-  .preset-row select,
-  .field select,
+  .source-field {
+    min-height: var(--row-h);
+    padding-left: calc(var(--box) + var(--gap));
+  }
+
+  select,
   .field input[type='number'],
   .field input[type='color'] {
     min-width: 5.5rem;
-    padding: 0.18rem 0.3rem;
-    border: 1px solid var(--border);
-    border-radius: 6px;
+    height: 30px;
+    padding: 0 0.4rem;
+    border: 1px solid transparent;
+    border-radius: 4px;
     color: var(--text);
-    background: var(--surface);
+    background: var(--surface-2);
     font: inherit;
-    font-size: 0.76rem;
+    cursor: pointer;
   }
 
   .preset-row select {
     min-width: 0;
+    height: 32px;
+    font-weight: 500;
+  }
+
+  .field input[type='number'] {
+    width: 5.5rem;
+    cursor: text;
+    font-variant-numeric: tabular-nums;
   }
 
   .field input[type='color'] {
-    width: 3.2rem;
-    min-width: 3.2rem;
-    padding: 0.1rem;
+    width: 3rem;
+    min-width: 3rem;
+    padding: 0.2rem;
+  }
+
+  select:hover,
+  .field input:is([type='number'], [type='color']):hover {
+    border-color: var(--border);
+  }
+
+  input:disabled,
+  select:disabled {
+    cursor: default;
+    opacity: 0.5;
+  }
+
+  .field:has(:disabled) > span,
+  .check:has(:disabled) {
+    color: var(--muted);
+    cursor: default;
   }
 
   .check {
     display: flex;
     align-items: center;
-    gap: 0.4rem;
-    font-size: 0.79rem;
+    gap: var(--gap);
+    min-height: 28px;
     cursor: pointer;
   }
 
-  .check.indent {
-    padding-left: 1.1rem;
-  }
-
   .indent {
-    margin-left: 1.1rem;
+    padding-left: calc(var(--box) + var(--gap));
   }
 
-  @media (max-width: 760px) {
+  select:focus-visible,
+  .text-action:focus-visible,
+  summary:focus-visible,
+  input:focus-visible:not(.search) {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  @media (pointer: coarse) {
     .display-panel {
-      top: auto;
-      right: 0.5rem;
-      bottom: 3.4rem;
-      height: min(48%, 60vh);
-      width: calc(100% - 1rem);
+      --row-h: 44px;
+      --box: 1.1rem;
+    }
+
+    li .row {
+      --row-h: 44px;
+    }
+
+    .search,
+    select,
+    .preset-row select,
+    .field input[type='number'],
+    .field input[type='color'] {
+      height: 44px;
+    }
+
+    .text-action,
+    .check {
+      min-height: 44px;
     }
   }
 </style>

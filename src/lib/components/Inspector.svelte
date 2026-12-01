@@ -2,6 +2,7 @@
 import type { ExportSummary, PickResult, ViewerStats } from '../../types'
 import { formatBytes, formatCount, formatTimestamp } from '../format'
 import { knownObjectLabel, objectGroupLabel, objectTypeLabel } from '../object-labels'
+import type { InspectorTab } from '../panel-layout'
 import { updateViewSettings, viewSettings } from '../stores/view-settings.svelte'
 import { zh } from '../strings/zh'
 import SyncCellDetails from './SyncCellDetails.svelte'
@@ -10,12 +11,17 @@ let {
   summary,
   stats,
   selection,
-  onClose,
+  fileName,
+  fileSize,
+  selectedTab = $bindable('layer'),
 }: {
   summary: ExportSummary
   stats: ViewerStats | null
   selection: PickResult | null
-  onClose: () => void
+  fileName: string
+  fileSize: number
+  /** Bindable so the layer title and warning badge can open a specific tab. */
+  selectedTab?: InspectorTab
 } = $props()
 
 let unnamedTypes = $derived(
@@ -24,7 +30,7 @@ let unnamedTypes = $derived(
   ),
 )
 
-type Tab = 'layer' | 'selection' | 'data' | 'online'
+type Tab = InspectorTab
 const TABS: { id: Tab; label: string }[] = [
   { id: 'layer', label: zh.inspector.tabs.layer },
   { id: 'selection', label: zh.inspector.tabs.selection },
@@ -39,7 +45,6 @@ const syncBands = [
   [online.syncEarlier, '#81a2bd'],
   [online.syncUnchecked, '#aaa'],
 ] as const
-let selectedTab = $state<Tab>('layer')
 const multiplayer = $derived(summary.multiplayer)
 const sync = $derived(summary.sync)
 const showOnline = $derived(multiplayer != null || sync != null || summary.has_mods)
@@ -119,11 +124,6 @@ function syncStatus(state: string): string {
 </script>
 
 <aside class="inspector" aria-label={zh.inspector.panelLabel}>
-  <header>
-    <strong>{zh.inspector.title}</strong>
-    <button type="button" class="close" aria-label={zh.inspector.closeLabel} onclick={onClose}>×</button>
-  </header>
-
   <nav aria-label={zh.inspector.tabsLabel}>
     {#each TABS.filter((item) => item.id !== 'online' || showOnline) as item (item.id)}
       <button
@@ -143,7 +143,10 @@ function syncStatus(state: string): string {
         <dt>{zh.summary.fields.map}</dt>
         <dd>{summary.size.width} × {summary.size.height} {zh.map.tileUnit}</dd>
         <dt>{zh.summary.fields.chunks}</dt>
-        <dd>{summary.size.chunk_width} × {summary.size.chunk_height}</dd>
+        <dd>
+          {summary.size.chunk_width} × {summary.size.chunk_height}{zh.summary.chunkSizePrefix}
+          {summary.size.chunk_size} {zh.map.tileUnit}
+        </dd>
         <dt>{zh.summary.fields.camera}</dt>
         <dd>{cameraLabel(summary)}</dd>
         {#if stats}
@@ -168,6 +171,7 @@ function syncStatus(state: string): string {
           {summary.warnings.length} {zh.summary.warningCountSuffix}
         </button>
       {/if}
+      <p class="hint">{zh.map.hint}</p>
     {:else if tab === 'selection'}
       {#if !selection}
         <p class="hint">{zh.inspector.selectionHint}</p>
@@ -202,6 +206,9 @@ function syncStatus(state: string): string {
       {/if}
     {:else if tab === 'data'}
       <h3>{zh.inspector.exportTitle}</h3>
+      <p class="meta">
+        {fileName} · {formatBytes(fileSize)} · {zh.summary.uncompressed} {formatBytes(summary.files.uncompressed_bytes)}
+      </p>
       <dl>
         <dt>{zh.summary.fields.exporter}</dt>
         <dd>{summary.exporter.name} {summary.exporter.version}</dd>
@@ -241,12 +248,23 @@ function syncStatus(state: string): string {
       {/if}
 
       <h3>{zh.summary.renderData}</h3>
+      <p class="render-state" class:yes={summary.render.has_render}>
+        {summary.render.has_render ? zh.summary.renderPresent : zh.summary.renderMissing}
+      </p>
       <ul class="flags">
         <li><span>{zh.summary.flags.falloffLookup}</span><span class:yes={summary.render.falloff_lookup}>{summary.render.falloff_lookup ? zh.summary.present : zh.summary.absent}</span></li>
         <li><span>{zh.summary.flags.postProcessing}</span><span class:yes={summary.render.post_processing}>{summary.render.post_processing ? zh.summary.present : zh.summary.absent}</span></li>
         <li><span>{zh.summary.flags.view}</span><span class:yes={summary.render.view}>{summary.render.view ? zh.summary.present : zh.summary.absent}</span></li>
         <li><span>{zh.summary.flags.screenPasses}</span><span class:yes={summary.render.screen_passes}>{summary.render.screen_passes ? zh.summary.present : zh.summary.absent}</span></li>
+        <li><span>{zh.summary.flags.extraSprites}</span><span class:yes={summary.render.extra_sprites}>{summary.render.extra_sprites ? zh.summary.present : zh.summary.absent}</span></li>
       </ul>
+      {#if summary.render.notes.length}
+        <ul class="warnings">
+          {#each summary.render.notes as note}
+            <li>{note}</li>
+          {/each}
+        </ul>
+      {/if}
 
       {#if summary.warnings.length}
         <h3>{zh.inspector.warnings}</h3>
@@ -400,113 +418,126 @@ function syncStatus(state: string): string {
   .sync-toggle, .sync-legend, .sync-legend span {
     display: flex;
     align-items: center;
-    gap: 0.4rem;
+    gap: 0.5rem;
+  }
+  .sync-toggle {
+    min-height: 30px;
+    margin-top: 0.4rem;
+    cursor: pointer;
   }
   .sync-legend {
     flex-wrap: wrap;
-    gap: 0.3rem 0.8rem;
-    margin-block: 0.5rem;
-    font-size: 0.8rem;
+    gap: 0.3rem 0.9rem;
+    margin-block: 0.4rem 0;
+    color: var(--muted);
+    font-size: 0.8125rem;
   }
+  /* Swatches are data colours from the map overlay, not UI accents. */
   .sync-legend i {
-    width: 1rem;
-    height: 0.65rem;
+    width: 0.9rem;
+    height: 0.6rem;
     background: var(--swatch);
   }
   .sync-legend .region-swatch {
     border: 2px dashed #59d7b1;
   }
+
+  /* Fills the panel slot from MapPanels; only the body scrolls. */
   .inspector {
-    position: absolute;
-    top: 4.1rem;
-    right: 0.75rem;
-    bottom: 4.1rem;
-    z-index: 5;
+    --pad: 0.75rem;
+    --mono: ui-monospace, 'Cascadia Code', monospace;
+
     display: flex;
+    flex: 1 1 auto;
     flex-direction: column;
-    width: min(21rem, calc(100% - 1.5rem));
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    background: rgb(7 11 14 / 94%);
-    box-shadow: 0 12px 32px rgb(0 0 0 / 35%);
-    backdrop-filter: blur(8px);
-    overflow: hidden;
+    min-height: 0;
+    color: var(--text);
+    font-size: 0.8125rem;
+    line-height: 1.4;
+    color-scheme: dark;
   }
 
-  header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0.6rem 0.75rem;
-    border-bottom: 1px solid var(--border);
-    font-size: 0.9rem;
-  }
-
-  .close {
-    border: 0;
-    color: var(--muted);
-    background: transparent;
-    font-size: 1.1rem;
-    cursor: pointer;
-  }
-
+  /* Tabs read as an underlined index, not a row of capsules. */
   nav {
     display: flex;
-    gap: 0.2rem;
-    padding: 0.4rem 0.45rem;
+    padding: 0 calc(var(--pad) - 0.35rem);
     border-bottom: 1px solid var(--border);
   }
 
   nav button {
     flex: 1;
-    padding: 0.25rem 0.2rem;
-    border: 1px solid transparent;
-    border-radius: 6px;
+    min-height: 36px;
+    margin-bottom: -1px;
+    padding: 0 0.35rem;
+    border: 0;
+    border-bottom: 2px solid transparent;
     color: var(--muted);
     background: transparent;
-    font-size: 0.72rem;
+    font: inherit;
+    font-size: 0.8125rem;
     cursor: pointer;
   }
 
+  nav button:hover {
+    color: var(--text);
+  }
+
   nav button.active {
-    border-color: var(--accent);
-    color: var(--accent);
-    background: var(--accent-dim);
+    border-bottom-color: var(--accent);
+    color: var(--text);
+    font-weight: 600;
   }
 
   .body {
-    flex: 1;
+    flex: 1 1 auto;
+    min-height: 0;
     overflow: auto;
-    padding: 0.7rem 0.8rem 0.9rem;
+    overscroll-behavior: contain;
+    padding: 0.75rem var(--pad) 1rem;
   }
 
   .eyebrow {
     margin: 0;
     color: var(--muted);
-    font-size: 0.72rem;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-size: 0.75rem;
   }
 
   h2 {
-    margin: 0.15rem 0 0.7rem;
-    font-size: 1.15rem;
+    margin: 0.1rem 0 0.75rem;
+    font-size: 1.0625rem;
+    font-weight: 600;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
   }
 
+  /* Section labels double as dividers: a hairline, then a small muted label. */
   h3 {
-    margin: 1rem 0 0.45rem;
+    margin: 0.9rem calc(-1 * var(--pad)) 0.45rem;
+    padding: 0.65rem var(--pad) 0;
+    border-top: 1px solid var(--border);
     color: var(--muted);
-    font-size: 0.76rem;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-size: 0.75rem;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+  }
+
+  .body > h3:first-child {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .meta {
+    margin: 0 0 0.5rem;
+    color: var(--muted);
+    overflow-wrap: anywhere;
   }
 
   dl {
     display: grid;
-    grid-template-columns: auto 1fr;
-    gap: 0.32rem 0.7rem;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 0.3rem 0.75rem;
     margin: 0;
-    font-size: 0.8rem;
   }
 
   dt {
@@ -516,100 +547,13 @@ function syncStatus(state: string): string {
   dd {
     margin: 0;
     text-align: right;
-    font-family: ui-monospace, 'Cascadia Code', monospace;
-    overflow-wrap: anywhere;
-  }
-
-  .name-setting {
-    display: flex;
-    align-items: center;
-    gap: 0.3rem;
-    margin-bottom: 0.4rem;
-    font-size: 0.8rem;
-  }
-
-  .players {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 0.75rem;
     font-variant-numeric: tabular-nums;
-  }
-
-  .players th,
-  .players td {
-    padding: 0.25rem;
-    border-bottom: 1px solid var(--border);
-    text-align: left;
-    vertical-align: top;
-  }
-
-  .players th {
-    font-weight: normal;
-    color: var(--muted);
-  }
-
-  .player-name {
     overflow-wrap: anywhere;
   }
 
-  .badge {
-    display: inline-block;
-    padding: 0 0.25rem;
-    border-radius: 4px;
-    color: var(--accent);
-    background: var(--accent-dim);
-  }
-
-  .hint {
-    color: var(--muted);
-    font-size: 0.8rem;
-    line-height: 1.45;
-  }
-
-  .card {
-    display: grid;
-    gap: 0.18rem;
-    margin: 0.45rem 0;
-    padding: 0.55rem 0.6rem;
-    border: 1px solid var(--border);
-    border-radius: 9px;
-    background: var(--surface-2);
-  }
-
-  .card strong {
-    font-size: 0.88rem;
-  }
-
-  .mono {
-    color: var(--muted);
-    font-family: ui-monospace, 'Cascadia Code', monospace;
-    font-size: 0.74rem;
-  }
-
-  .grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 0.35rem;
-  }
-
-  .grid div {
-    padding: 0.4rem 0.5rem;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--surface-2);
-  }
-
-  .grid span {
-    display: block;
-    color: var(--muted);
-    font-size: 0.7rem;
-  }
-
-  .grid strong {
-    display: block;
-    margin-top: 0.1rem;
-    font-family: ui-monospace, 'Cascadia Code', monospace;
-    font-size: 0.88rem;
+  .render-state {
+    margin: 0 0 0.4rem;
+    color: var(--warning);
   }
 
   .flags {
@@ -618,45 +562,196 @@ function syncStatus(state: string): string {
     margin: 0;
     padding: 0;
     list-style: none;
-    font-size: 0.8rem;
   }
 
   .flags li {
     display: flex;
     justify-content: space-between;
-    gap: 0.6rem;
+    gap: 0.75rem;
+    min-width: 0;
   }
 
-  .yes {
-    color: var(--accent);
+  .flags li > span:first-child {
+    overflow-wrap: anywhere;
+  }
+
+  .flags li > span:last-child {
+    flex: none;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Present/absent is information, not interaction: use full text weight, not the accent. */
+  .flags li > span.yes,
+  .render-state.yes {
+    color: var(--text);
+  }
+
+  /* Statistics: a two-column ledger of figures, no boxes. */
+  .grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.55rem 0.75rem;
+  }
+
+  .grid span {
+    display: block;
+    color: var(--muted);
+    font-size: 0.75rem;
+  }
+
+  .grid strong {
+    display: block;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  details {
+    margin-top: 0.7rem;
+  }
+
+  details summary {
+    min-height: 30px;
+    display: flex;
+    align-items: center;
+    color: var(--muted);
+    cursor: pointer;
+  }
+
+  details summary:hover {
+    color: var(--text);
+  }
+
+  details .flags {
+    margin-top: 0.2rem;
+    font-family: var(--mono);
+    font-size: 0.75rem;
+  }
+
+  /* Picked block / objects: flat ledger entries separated by hairlines. */
+  .card {
+    display: grid;
+    gap: 0.15rem;
+    padding: 0.55rem 0;
+  }
+
+  .card + .card,
+  .hint + .card {
+    border-top: 1px solid var(--border);
+  }
+
+  .card strong {
+    font-size: 0.9375rem;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .mono {
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 0.75rem;
+    overflow-wrap: anywhere;
+  }
+
+  .hint {
+    margin: 0.6rem 0 0;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+
+  .name-setting {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-height: 30px;
+    cursor: pointer;
+  }
+
+  input[type='checkbox'] {
+    width: 0.95rem;
+    height: 0.95rem;
+    margin: 0;
+    accent-color: var(--accent);
+  }
+
+  .players {
+    width: 100%;
+    margin-top: 0.3rem;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .players th,
+  .players td {
+    padding: 0.3rem 0.4rem 0.3rem 0;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .players th {
+    color: var(--muted);
+    font-size: 0.75rem;
+    font-weight: 500;
+  }
+
+  .player-name {
+    overflow-wrap: anywhere;
+  }
+
+  /* Player roles stay as words after the name, not filled pills. */
+  .badge {
+    margin-left: 0.35rem;
+    color: var(--muted);
+    font-size: 0.75rem;
   }
 
   .warnings {
     margin: 0;
     padding-left: 1.1rem;
     color: var(--muted);
-    font-size: 0.76rem;
-    line-height: 1.4;
+    line-height: 1.45;
   }
 
+  .warnings li + li {
+    margin-top: 0.25rem;
+  }
+
+  /* A link-like jump to the data tab; warning colour carries the meaning. */
   .warn {
-    margin-top: 0.8rem;
-    padding: 0.35rem 0.55rem;
-    border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
-    border-radius: 7px;
+    min-height: 30px;
+    margin-top: 0.6rem;
+    padding: 0;
+    border: 0;
     color: var(--warning);
     background: transparent;
-    font-size: 0.78rem;
+    font: inherit;
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--warning) 45%, transparent);
+    text-underline-offset: 0.2em;
     cursor: pointer;
   }
 
-  @media (max-width: 760px) {
-    .inspector {
-      top: auto;
-      right: 0.5rem;
-      bottom: 3.4rem;
-      height: min(48%, 60vh);
-      width: calc(100% - 1rem);
+  .warn:hover {
+    text-decoration-color: currentColor;
+  }
+
+  nav button:focus-visible,
+  .warn:focus-visible,
+  details summary:focus-visible,
+  input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  @media (pointer: coarse) {
+    nav button,
+    .warn,
+    details summary,
+    .name-setting,
+    .sync-toggle {
+      min-height: 44px;
     }
   }
 </style>
