@@ -9,7 +9,28 @@ export interface GameInfo {
   unity: string
 }
 
+export interface NameRef {
+  ns?: string | null
+  key?: string | null
+  id?: string | null
+  text?: string | null
+  mod?: string | null
+}
+export interface NameEntry {
+  text: string
+  missing?: boolean
+  from?: string | null
+}
+/** wasm-bindgen transfers the two Rust dictionaries as Maps, preserving literal keys. */
+export interface ExportNames {
+  language?: string
+  language_name?: string
+  language_version?: string
+  entries: Map<string, Map<string, NameEntry>>
+  fluids: Map<string, NameRef>
+}
 export interface LayerInfo {
+  title_ref?: NameRef
   index: number
   title: string
   override: string | null
@@ -105,6 +126,7 @@ export interface SyncSummary {
 }
 
 export interface ExportSummary {
+  names?: ExportNames | null
   format: string
   schema_version: number
   exporter: ExporterInfo
@@ -153,6 +175,7 @@ export interface ViewerStats {
   lighting_available: boolean
   lighting_enabled: boolean
   wasm_memory_bytes: number
+  gpu_buffer_bytes: number
   scene: SceneStats
 }
 
@@ -162,6 +185,7 @@ export interface PickBlock {
   block_id: number
   block_name: string
   liquid: string | null
+  fluid_value: number
 }
 
 export interface PickObjectView {

@@ -10,6 +10,7 @@ use crate::model::{CameraState, Exporter, GameInfo, Layer, Multiplayer, RenderSt
 /// Metadata shown by the viewer before any pixel is drawn.
 #[derive(Debug, Clone, Serialize)]
 pub struct ExportSummary {
+    pub names: Option<crate::ExportNames>,
     pub format: String,
     pub schema_version: u32,
     pub exporter: Exporter,
@@ -263,6 +264,7 @@ pub(crate) fn build_summary(
         exporter: manifest.exporter.clone(),
         game: manifest.game.clone(),
         created_utc: manifest.created_utc.clone(),
+        names: world.names.clone(),
         layer: world.layer.clone(),
         size: world.size.clone(),
         camera: world.camera.clone(),

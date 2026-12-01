@@ -61,6 +61,41 @@ impl CuExport {
         serde_wasm_bindgen::to_value(self.inner.summary()).map_err(to_js)
     }
 
+    /// Index the original records by the IDs from the parsed document. JS decodes only the selected row.
+    #[wasm_bindgen(js_name = objectRows)]
+    pub fn object_rows(&self) -> Result<js_sys::Array, JsValue> {
+        let bytes = self.inner.read_file("objects.jsonl").map_err(to_js)?;
+        let objects = self.inner.document().objects.as_ref().map_err(to_js)?;
+        let mut ids = objects.iter();
+        let mut name_refs = std::collections::BTreeMap::new();
+        let mut ranges = std::collections::BTreeMap::new();
+        let mut start = 0;
+        for line in bytes.split_inclusive(|&c| c == b'\n') {
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                let object = ids
+                    .next()
+                    .ok_or_else(|| to_js("object row index mismatch"))?;
+                if let Some(reference) = &object.name_ref {
+                    name_refs.insert(object.id, (&object.base_name, reference));
+                }
+                ranges.insert(object.id, [start, line.len()]);
+            }
+            start += line.len();
+        }
+        let out = js_sys::Array::new();
+        out.push(&js_sys::Uint8Array::from(bytes.as_slice()));
+        out.push(&serde_wasm_bindgen::to_value(&ranges)?);
+        out.push(&serde_wasm_bindgen::to_value(&name_refs)?);
+        Ok(out)
+    }
+
+    #[wasm_bindgen(js_name = fileBytes)]
+    pub fn file_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, JsValue> {
+        if !self.inner.contains_file(path) {
+            return Ok(None);
+        }
+        self.inner.read_file(path).map(Some).map_err(to_js)
+    }
     /// Build the scene without a GPU and return per-phase timings in milliseconds.
     /// Diagnostic only: the scene is dropped afterwards.
     #[wasm_bindgen(js_name = "profileScene")]
@@ -101,6 +136,11 @@ pub struct WorkerScene {
 
 #[wasm_bindgen]
 impl WorkerScene {
+    #[wasm_bindgen(js_name = spriteRegions)]
+    pub fn sprite_regions(&self) -> Result<JsValue, JsValue> {
+        Ok(serde_wasm_bindgen::to_value(&self.scene.sprite_regions)?)
+    }
+
     pub fn pack(self) -> Result<js_sys::Array, JsValue> {
         scene_transfer::pack(&self.scene, self.viewer)
     }
@@ -128,6 +168,15 @@ pub async fn create_viewer_from_scene_parts(
 }
 
 #[wasm_bindgen]
+pub enum DrawOutcome {
+    Presented,
+    Reconfigured,
+    Timeout,
+    Occluded,
+    Validation,
+}
+
+#[wasm_bindgen]
 pub struct MapViewer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -148,6 +197,50 @@ pub struct MapViewer {
     scene: SceneStats,
 }
 
+/// GPU resources ready to install. The current renderer remains usable during validation.
+#[wasm_bindgen]
+pub struct PreparedScene {
+    renderer: Renderer,
+    viewer: ViewerMetadata,
+    size: [u32; 2],
+    half: [f32; 2],
+    stats: SceneStats,
+}
+
+impl PreparedScene {
+    fn new(renderer: Renderer, scene: Scene, viewer: ViewerMetadata) -> Self {
+        Self {
+            renderer,
+            viewer,
+            size: [scene.width, scene.height],
+            half: [scene.half_width, scene.half_height],
+            stats: scene.stats,
+        }
+    }
+}
+
+fn upload_renderer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &Scene,
+    format: wgpu::TextureFormat,
+) -> (Renderer, impl Future<Output = Result<(), String>> + use<>) {
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let renderer = Renderer::new(device, queue, scene, format);
+    // Pop both scopes before yielding so subsequent draws always own their errors.
+    let validated = validation.pop();
+    let allocated = memory.pop();
+    (renderer, async move {
+        let validation_error = validated.await;
+        let memory_error = allocated.await;
+        match validation_error.or(memory_error) {
+            Some(error) => Err(error.to_string()),
+            None => Ok(()),
+        }
+    })
+}
+
 #[derive(Serialize)]
 struct ViewerStats {
     camera: [f32; 2],
@@ -157,6 +250,7 @@ struct ViewerStats {
     lighting_available: bool,
     lighting_enabled: bool,
     wasm_memory_bytes: u64,
+    gpu_buffer_bytes: f64,
     scene: SceneStats,
 }
 
@@ -224,7 +318,8 @@ impl MapViewer {
         };
         surface.configure(&device, &config);
         performance_mark("cu.viewer.upload:start");
-        let renderer = Renderer::new(&device, &queue, &scene, render_format);
+        let (renderer, uploaded) = upload_renderer(&device, &queue, &scene, render_format);
+        uploaded.await?;
         performance_measure("cu.viewer.upload", "cu.viewer.upload:start");
 
         let mut camera = ViewCamera::new(focus, 8.0, [width as f32, height as f32]);
@@ -275,20 +370,39 @@ impl MapViewer {
         buffers: js_sys::Array,
     ) -> Result<(), JsValue> {
         let (scene, viewer) = scene_transfer::unpack(header, buffers)?;
-        let mut renderer = Renderer::new(&self.device, &self.queue, &scene, self.render_format);
-        renderer.apply(&self.settings);
-
-        self.renderer = renderer;
-        self.focus = viewer.focus;
-        self.layer_size = [scene.width, scene.height];
-        self.half_width = scene.half_width;
-        self.half_height = scene.half_height;
-        self.chunk_size = viewer.chunk_size;
-        self.chunk_cols = viewer.chunk_cols;
-        self.chunk_rows = viewer.chunk_rows;
-        self.scene = scene.stats;
-        self.clamp_camera();
+        let renderer = Renderer::new(&self.device, &self.queue, &scene, self.render_format);
+        self.install_scene(PreparedScene::new(renderer, scene, viewer));
         Ok(())
+    }
+
+    #[wasm_bindgen(js_name = prepareScene)]
+    pub fn prepare_scene(
+        &self,
+        header: JsValue,
+        buffers: js_sys::Array,
+    ) -> Result<js_sys::Promise, JsValue> {
+        let (scene, viewer) = scene_transfer::unpack(header, buffers)?;
+        let (renderer, uploaded) =
+            upload_renderer(&self.device, &self.queue, &scene, self.render_format);
+        let prepared = PreparedScene::new(renderer, scene, viewer);
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            uploaded.await.map_err(to_js)?;
+            Ok(prepared.into())
+        }))
+    }
+
+    #[wasm_bindgen(js_name = installScene)]
+    pub fn install_scene(&mut self, mut next: PreparedScene) {
+        next.renderer.apply(&self.settings);
+        self.renderer = next.renderer;
+        self.focus = next.viewer.focus;
+        self.layer_size = next.size;
+        [self.half_width, self.half_height] = next.half;
+        self.chunk_size = next.viewer.chunk_size;
+        self.chunk_cols = next.viewer.chunk_cols;
+        self.chunk_rows = next.viewer.chunk_rows;
+        self.scene = next.stats;
+        self.clamp_camera();
     }
 
     #[wasm_bindgen(js_name = "focusCamera")]
@@ -315,6 +429,16 @@ impl MapViewer {
             self.focus
         };
         frame.place(&mut self.camera, target);
+        self.clamp_camera();
+    }
+
+    #[wasm_bindgen(js_name = locateAt)]
+    pub fn locate_at(&mut self, x: f32, y: f32, left: f32, top: f32, right: f32, bottom: f32) {
+        let Some(frame) = NavigationFrame::from_edges(left, top, right, bottom) else {
+            return;
+        };
+        self.navigation = frame;
+        frame.place(&mut self.camera, [x, y]);
         self.clamp_camera();
     }
 
@@ -352,7 +476,7 @@ impl MapViewer {
     /// Return the block, liquid and topmost objects under a canvas pixel.
     pub fn pick(&self, x: f32, y: f32) -> Result<JsValue, JsValue> {
         let world = self.camera.screen_to_world([x, y]);
-        let result = self.renderer.pick_displayed(world, true);
+        let result = self.renderer.pick_displayed(world, true, usize::MAX);
         serde_wasm_bindgen::to_value(&result).map_err(to_js)
     }
 
@@ -360,7 +484,7 @@ impl MapViewer {
         let world = self.camera.screen_to_world([x, y]);
         let result = self
             .renderer
-            .pick_displayed(world, self.settings.object_hover);
+            .pick_displayed(world, self.settings.object_hover, 1);
         serde_wasm_bindgen::to_value(&result).map_err(to_js)
     }
 
@@ -398,18 +522,18 @@ impl MapViewer {
         self.renderer.lighting_available()
     }
 
-    pub fn draw(&mut self) -> Result<(), JsValue> {
+    pub fn draw(&mut self) -> DrawOutcome {
         let frame = self.surface.get_current_texture();
         let texture = match frame {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                return Ok(());
+                return DrawOutcome::Reconfigured;
             }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => return Ok(()),
+            wgpu::CurrentSurfaceTexture::Timeout => return DrawOutcome::Timeout,
+            wgpu::CurrentSurfaceTexture::Occluded => return DrawOutcome::Occluded,
+            wgpu::CurrentSurfaceTexture::Validation => return DrawOutcome::Validation,
         };
 
         let view = texture.texture.create_view(&wgpu::TextureViewDescriptor {
@@ -424,7 +548,7 @@ impl MapViewer {
         self.renderer.draw(&mut encoder, &view, &self.camera);
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(texture);
-        Ok(())
+        DrawOutcome::Presented
     }
 
     pub fn stats(&self) -> Result<JsValue, JsValue> {
@@ -436,6 +560,7 @@ impl MapViewer {
             chunk_total: self.chunk_cols.saturating_mul(self.chunk_rows),
             lighting_available: self.renderer.lighting_available(),
             lighting_enabled: self.renderer.lighting_enabled(),
+            gpu_buffer_bytes: self.renderer.buffer_bytes() as f64,
             wasm_memory_bytes: core::arch::wasm32::memory_size(0) as u64 * 65_536,
             scene: self.scene.clone(),
         };

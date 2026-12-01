@@ -1,8 +1,9 @@
 <script lang="ts">
-import type { ViewerStats } from '../../types'
+import type { ExportNames, ViewerStats } from '../../types'
 import type { ViewSettings } from '../generated/ViewSettings'
 import type { WallholeMode } from '../generated/WallholeMode'
 import type { WwmrMode } from '../generated/WwmrMode'
+import type { ObjectNameIndex } from '../object-labels'
 import { objectGroups, setGroupResults } from '../object-search'
 import {
   applyPreset,
@@ -18,13 +19,21 @@ import { zh } from '../strings/zh'
 
 let {
   stats,
+  names,
+  nameIndex,
   client,
   query = $bindable(''),
   onSearch,
+  solo,
+  onSolo,
 }: {
   stats: ViewerStats
+  names?: ExportNames | null
+  nameIndex?: ObjectNameIndex
   client: boolean
   query?: string
+  solo: string | null
+  onSolo: (key: string | null) => void
   onSearch: (keys: string[]) => void
 } = $props()
 
@@ -35,11 +44,12 @@ function getPresetSelection(): PresetKey | 'custom' {
 }
 
 function selectPreset(key: PresetKey | 'custom' | undefined) {
+  if (solo) onSolo(null)
   if (key && key !== 'custom') applyPreset(key)
 }
 
 const filteredGroups = $derived(
-  objectGroups(stats.scene.type_counts, stats.scene.group_counts, query),
+  objectGroups(stats.scene.type_counts, stats.scene.group_counts, query, names, nameIndex),
 )
 
 $effect(() => {
@@ -79,15 +89,37 @@ let specialRows = $derived.by(() => {
   return needle.length === 0 ? rows : rows.filter((row) => row.label.includes(needle))
 })
 
+let soloDialog: HTMLDialogElement
+let menuKey = $state('')
+let menuLabel = $state('')
+
+function openRowMenu(event: MouseEvent, key: string, label: string) {
+  event.stopPropagation()
+  event.preventDefault()
+  menuKey = key
+  menuLabel = label
+  soloDialog.showModal()
+}
+
+function altSolo(event: MouseEvent) {
+  if (!event.altKey || !(event.target instanceof Element)) return
+  const key = event.target.closest<HTMLElement>('[data-solo]')?.dataset.solo
+  if (!key) return
+  event.preventDefault()
+  event.stopPropagation()
+  onSolo(key)
+}
+
 function groupOn(id: string): boolean {
-  return viewSettings.groups[id] ?? true
+  return solo ? solo.split('/')[0] === id : (viewSettings.groups[id] ?? true)
 }
 
 function typeOn(key: string): boolean {
-  return viewSettings.types[key] ?? true
+  return solo ? key === solo || key.startsWith(`${solo}/`) : (viewSettings.types[key] ?? true)
 }
 
 function toggleGroup(id: string, on: boolean) {
+  if (solo) onSolo(null)
   updateViewSettings((settings) => {
     settings.groups[id] = on
     if (on) {
@@ -99,6 +131,7 @@ function toggleGroup(id: string, on: boolean) {
 }
 
 function toggleType(key: string, on: boolean) {
+  if (solo) onSolo(null)
   updateViewSettings((settings) => {
     settings.types[key] = on
   })
@@ -114,15 +147,13 @@ function toggleSpecial(id: string, on: boolean) {
 }
 
 function setAll(on: boolean) {
+  if (solo) {
+    onSolo(null)
+    if (on) return
+  }
   updateViewSettings((settings) => {
     for (const group of filteredGroups) {
       setGroupResults(settings, group, on)
-    }
-    for (const row of specialRows) {
-      if (row.id === 'terrain') settings.terrain = on
-      else if (row.id === 'background') settings.backgroundWalls = on
-      else if (row.id === 'liquids') settings.liquids.enabled = on
-      else if (row.id === 'lights') settings.lights = on
     }
   })
 }
@@ -161,7 +192,7 @@ function parseColor(value: string): [number, number, number] {
         <option value={key}>{label}</option>
       {/each}
     </select>
-    <button type="button" class="text-action" onclick={resetViewSettings}>{zh.display.preset.reset}</button>
+    <button type="button" class="text-action" onclick={() => { if (solo) onSolo(null); resetViewSettings() }}>{zh.display.preset.reset}</button>
   </div>
 
   {#if specialRows.length}
@@ -238,10 +269,11 @@ function parseColor(value: string): [number, number, number] {
     </div>
   </div>
 
-  <div class="groups">
+  <!-- svelte-ignore a11y_no_static_element_interactions a11y_click_events_have_key_events -->
+  <div class="groups" onclickcapture={altSolo}>
     {#each filteredGroups as group (group.id)}
       <details open={Boolean(query.trim())}>
-        <summary class:zero={group.count === 0}>
+        <summary class:zero={group.count === 0} data-solo={group.id}>
           <input
             type="checkbox"
             checked={groupOn(group.id)}
@@ -252,19 +284,21 @@ function parseColor(value: string): [number, number, number] {
           />
           <span>{group.label}</span>
           <small>{group.count.toLocaleString()}</small>
+          <button type="button" class="row-menu" aria-label={zh.display.rowMenu(group.label)} onclick={(e) => openRowMenu(e, group.id, group.label)}>⋯</button>
         </summary>
         <ul>
           {#each group.types as type (type.key)}
-            <li>
+            <li class="type-entry" data-solo={type.key}>
               <label class="row" class:zero={type.count === 0}>
                 <input
                   type="checkbox"
                   checked={typeOn(type.key)}
                   onchange={(event) => toggleType(type.key, event.currentTarget.checked)}
                 />
-                <span title={type.baseName}>{type.name}</span>
+                <span title={[type.baseName, type.aliases[0]].filter(Boolean).join(' · ')}>{type.name}{#if type.currentId} <small>{type.currentId}</small>{/if}</span>
                 <small>{type.count.toLocaleString()}</small>
               </label>
+              <button type="button" class="row-menu" aria-label={zh.display.rowMenu(type.name)} onclick={(e) => openRowMenu(e, type.key, type.name)}>⋯</button>
             </li>
           {/each}
         </ul>
@@ -510,9 +544,22 @@ function parseColor(value: string): [number, number, number] {
       </div>
     </details>
   </div>
+  <dialog bind:this={soloDialog} aria-labelledby="row-menu-title">
+    <strong id="row-menu-title">{menuLabel}</strong>
+    <form method="dialog"><button class="tool" type="submit" onclick={() => onSolo(menuKey)}>{solo === menuKey ? zh.display.restoreSolo : zh.display.solo}</button>
+    <button type="submit" class="tool">{zh.map.closeDialog}</button></form>
+  </dialog>
 </aside>
 
 <style>
+  .groups summary[data-solo] { grid-template-columns: var(--box) minmax(0, 1fr) auto 24px var(--chev); }
+  .type-entry { display: flex; align-items: center; }
+  .type-entry label { flex: 1; min-width: 0; }
+  .row-menu { min-width: 24px; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
+  .row-menu:hover { color: var(--accent); }
+  dialog { border: 1px solid var(--border); color: var(--text); background: var(--surface); }
+  dialog form { display: flex; gap: 6px; margin-top: 12px; }
+
   /* Fills the panel slot from MapPanels. The group list scrolls on its own while there is room;
      on short screens it keeps a minimum height and the whole panel scrolls instead. */
   .display-panel {

@@ -155,6 +155,7 @@ pub struct SpriteInfo {
 
 #[derive(Debug, Deserialize)]
 pub struct ObjectRecord {
+    pub name_ref: Option<crate::NameRef>,
     #[serde(default)]
     pub id: i64,
     #[serde(default)]

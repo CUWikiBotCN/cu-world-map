@@ -1,11 +1,13 @@
 <script lang="ts">
-import { onDestroy, tick, untrack } from 'svelte'
+import { onDestroy, tick } from 'svelte'
+import { version } from '../../../package.json'
 import type { ExportSummary, PickResult, ViewerStats } from '../../types'
-import { createViewer, type MapViewer } from '../export'
+import { createViewer, DrawOutcome, type MapViewer } from '../export'
 import { formatBytes, formatCount } from '../format'
 import type { ViewSettings } from '../generated/ViewSettings'
+import type { InspectionData } from '../inspection'
 import { MapGesture } from '../map-gesture'
-import { objectGroupLabel, objectTypeLabel } from '../object-labels'
+import { objectGroupLabel, pickedName, worldFluidLabel } from '../object-labels'
 import {
   currentLayoutMode,
   type InspectorTab,
@@ -27,28 +29,22 @@ import SyncCellDetails from './SyncCellDetails.svelte'
 import ZoomControls from './ZoomControls.svelte'
 
 let {
-  scene,
-  sceneVersion,
   summary,
   fileName,
   fileSize,
-  startedAt,
   onPick,
-  onStarted,
   error = '',
+  lastOpenError,
   rebuilding,
   rebuildError,
   onCancelRebuild,
 }: {
-  scene: SceneParts | null
-  sceneVersion: number
   summary: ExportSummary
   fileName: string
   fileSize: number
-  startedAt: number
   onPick: () => void
-  onStarted: () => void
   error?: string
+  lastOpenError: string
   rebuilding: boolean
   rebuildError: string
   onCancelRebuild: () => void
@@ -60,6 +56,9 @@ let ready = $state(false)
 let running = false
 let frame = 0
 let dirty = true
+let retryAt = 0
+let skipped = 0
+let settingsStart: number | null = null
 let stats = $state<ViewerStats | null>(null)
 let viewerError = $state('')
 let imageDialog = $state.raw<AbortController | null>(null)
@@ -69,7 +68,26 @@ let hintVisible = $state(false)
 let hintTimer: ReturnType<typeof setTimeout>
 let previousFocus: HTMLElement | null = null
 let helpDialog: HTMLDialogElement
-let helpButton: HTMLButtonElement
+let menuButton: HTMLButtonElement
+let menu: HTMLElement
+let aboutDialog: HTMLDialogElement
+let menuHidden = $state(false)
+let debug = $state(false)
+let frameMs = $state(0)
+let inspection = $state.raw<InspectionData>()
+let cursorBlock = $state<PickResult['block']>(null)
+const cursorLiquid = $derived(
+  cursorBlock
+    ? worldFluidLabel(
+        cursorBlock.liquid,
+        cursorBlock.fluid_value,
+        summary.names,
+        inspection?.fluidNames.get(cursorBlock.fluid_value),
+      )
+    : '',
+)
+let cursorObject = $state('')
+let cursorPoint: { x: number; y: number } | null = null
 const movement: Record<string, [number, number]> = {
   w: [0, 1],
   arrowup: [0, 1],
@@ -83,15 +101,20 @@ const movement: Record<string, [number, number]> = {
 const heldKeys = new Set<string>()
 let panTime = 0
 let saveButton: HTMLButtonElement
+let solo = $state<string | null>(null)
+let nearRestore = $state(false)
 let objectQuery = $state('')
 
+let activeSearchKeys: string[] = []
 function showSearchMatches(keys: string[]) {
+  activeSearchKeys = keys
   if (viewer?.setSearchTypes(keys)) dirty = true
 }
 let mode = $state<LayoutMode>(currentLayoutMode())
 let panels = $state<ReturnType<typeof MapPanels>>()
 let topbarHeight = $state(44)
 let statusBar: HTMLElement
+let inspectorView = $state<ReturnType<typeof Inspector>>()
 let inspectorTab = $state<InspectorTab>('layer')
 let selection = $state<PickResult | null>(null)
 let dragging = $state(false)
@@ -108,7 +131,6 @@ let hover = $state<{
 } | null>(null)
 let lastStatsAt = 0
 let firstFrameStart: number | null = null
-let startedVersion = -1
 
 let displayError = $derived(error || viewerError)
 let overrideKind = $derived(
@@ -127,77 +149,60 @@ $effect(() => {
   })
 })
 
-$effect(() => {
-  const version = sceneVersion
-  if (version === startedVersion) return
-  const parts = untrack(() => scene)
-  if (!parts) return
-  startedVersion = version
-  let cancelled = false
-  void start(parts, () => cancelled)
-  return () => {
-    cancelled = true
-    stopViewer()
-  }
-})
-
 onDestroy(stopViewer)
 
-export function replaceScene(parts: SceneParts) {
-  if (!viewer) throw new Error(zh.errors.canvasNotMounted)
-  closeSaveDialog()
-  resetGesture()
-  clearHover()
-  viewer.replaceSceneFromParts(parts.header, parts.buffers)
-  objectQuery = ''
-  selection = null
-  viewerError = ''
-  lastStatsAt = Number.NEGATIVE_INFINITY
-  dirty = true
-}
-
-async function start(parts: SceneParts, isCancelled: () => boolean) {
-  const element = canvas
-  const host = element?.parentElement
-  if (!element || !host) {
-    viewerError = zh.errors.canvasNotMounted
-    onStarted()
-    return
-  }
-
-  const dpr = Math.min(window.devicePixelRatio || 1, 2)
-  const rect = host.getBoundingClientRect()
-  const width = Math.max(1, Math.round(rect.width * dpr))
-  const height = Math.max(1, Math.round(rect.height * dpr))
-  element.width = width
-  element.height = height
-
-  try {
-    const created = await createViewer(parts, element, width, height)
-    if (isCancelled()) {
+export async function loadScene(parts: SceneParts, signal: AbortSignal, startedAt?: number) {
+  signal.throwIfAborted()
+  if (viewer) {
+    const staged = await viewer.prepareScene(parts.header, parts.buffers)
+    if (signal.aborted) {
+      staged.free()
+      signal.throwIfAborted()
+    }
+    closeSaveDialog()
+    viewer.installScene(staged)
+    resetGesture()
+    clearHover()
+    if (startedAt !== undefined) {
+      objectQuery = ''
+      activeSearchKeys = []
+      selection = null
+    } else {
+      showSearchMatches(activeSearchKeys)
+    }
+  } else {
+    const element = canvas
+    const host = element?.parentElement
+    if (!element || !host) throw new Error(zh.errors.canvasNotMounted)
+    const ratio = Math.min(window.devicePixelRatio || 1, 2)
+    const rect = host.getBoundingClientRect()
+    element.width = Math.max(1, Math.round(rect.width * ratio))
+    element.height = Math.max(1, Math.round(rect.height * ratio))
+    const created = await createViewer(parts, element, element.width, element.height)
+    if (signal.aborted) {
       created.free()
-      return
+      signal.throwIfAborted()
     }
     viewer = created
-    ready = true
     resizeObserver = new ResizeObserver(onResize)
     resizeObserver.observe(host)
     onResize()
     applyViewSettings()
-    viewer.focusCamera()
+    ready = true
     running = true
-    dirty = true
-    lastStatsAt = 0
-    stats = viewer.stats() as ViewerStats
-    firstFrameStart = startedAt || null
     frame = requestAnimationFrame(loop)
-    onStarted()
-  } catch (cause) {
-    if (!isCancelled()) {
-      viewerError = errorText(cause)
-      onStarted()
-    }
   }
+  if (startedAt !== undefined) {
+    viewer.focusCamera()
+    if (solo) setSolo(null)
+    inspectorTab = 'layer'
+    firstFrameStart = startedAt
+  }
+  inspection = parts.inspection
+  viewerError = ''
+  stats = viewer.stats() as ViewerStats
+  lastStatsAt = Number.NEGATIVE_INFINITY
+  dirty = true
 }
 
 function stopViewer() {
@@ -261,29 +266,64 @@ function loop(time: number) {
     }
   }
   applyGestureMotion()
+  if (cursorPoint && canvas && viewer) {
+    const rect = canvas.getBoundingClientRect()
+    const pick = pickCanvasPoint(cursorPoint.x - rect.left, cursorPoint.y - rect.top, rect, 'hover')
+    cursorBlock = pick.block
+    cursorObject = pick.objects[0]
+      ? pickedName(pick.objects[0], summary.names, inspection?.objectNames)
+      : ''
+    cursorPoint = null
+  }
   if (pendingHover && time >= pendingHover.due) {
     showHover(pendingHover.x, pendingHover.y)
   }
-  if (dirty && viewer) {
-    dirty = false
-    try {
-      const drawStart = firstFrameStart === null ? 0 : performance.now()
-      viewer.draw()
-      if (firstFrameStart !== null) {
-        const end = performance.now()
-        performance.measure('cu.viewer.firstDraw', { start: drawStart, end })
-        performance.measure('cu.export.firstFrame', { start: firstFrameStart, end })
-        firstFrameStart = null
-      }
-      if (time - lastStatsAt > 500) {
-        stats = viewer.stats() as ViewerStats
-        lastStatsAt = time
-      }
-    } catch (cause) {
-      viewerError = errorText(cause)
-    }
-  }
+  if (dirty && viewer && time >= retryAt) drawFrame(viewer, time)
   frame = requestAnimationFrame(loop)
+}
+
+function drawFrame(active: MapViewer, time: number) {
+  try {
+    const start = performance.now()
+    const outcome = active.draw()
+    if (outcome !== DrawOutcome.Presented) {
+      skipped++
+      retryAt =
+        outcome === DrawOutcome.Reconfigured && skipped === 1
+          ? time
+          : time + Math.min(250, 16 * skipped)
+      return
+    }
+    const end = performance.now()
+    dirty = false
+    skipped = 0
+    retryAt = 0
+    if (debug) frameMs = end - start
+    if (firstFrameStart !== null) {
+      performance.measure('cu.viewer.firstDraw', { start, end })
+      performance.measure('cu.export.firstFrame', { start: firstFrameStart, end })
+      firstFrameStart = null
+    }
+    if (settingsStart !== null) {
+      performance.clearMeasures('cu.viewer.settingsDraw')
+      performance.measure('cu.viewer.settingsDraw', { start: settingsStart, end })
+      settingsStart = null
+    }
+    if (time - lastStatsAt > 500) {
+      stats = active.stats() as ViewerStats
+      lastStatsAt = time
+    }
+  } catch (cause) {
+    dirty = false
+    viewerError = errorText(cause)
+  }
+}
+
+function resumeDrawing() {
+  if (document.hidden) return
+  skipped = 0
+  retryAt = 0
+  dirty = true
 }
 
 function mapInput(node: HTMLCanvasElement) {
@@ -347,11 +387,15 @@ function onPointerDown(event: PointerEvent) {
 
 function onPointerMove(event: PointerEvent) {
   if (!viewer || !canvas) return
+  if (chromeHidden && event.pointerType !== 'touch')
+    nearRestore = event.clientX > window.innerWidth - 164 && event.clientY > window.innerHeight - 64
   if (gesture.active) {
     gesture.move(event)
     return
   }
   clearHover()
+  if (!chromeHidden && event.pointerType !== 'touch' && !event.buttons)
+    cursorPoint = { x: event.clientX, y: event.clientY }
   if (
     !chromeHidden &&
     event.pointerType !== 'touch' &&
@@ -375,6 +419,9 @@ function onPointerUp(event: PointerEvent) {
 }
 
 function clearHover() {
+  cursorPoint = null
+  cursorBlock = null
+  cursorObject = ''
   pendingHover = null
   hover = null
 }
@@ -435,7 +482,7 @@ function onDoubleClick(event: MouseEvent) {
   dirty = true
 }
 
-function frameMap(wholeLayer: boolean) {
+function frameMap(wholeLayer: boolean, target?: [number, number]) {
   if (!viewer || !canvas || !panels) return
   const rect = canvas.getBoundingClientRect()
   const area = chromeHidden
@@ -448,13 +495,14 @@ function frameMap(wholeLayer: boolean) {
       )
   if (area.right <= area.left || area.bottom <= area.top) return
   clearHover()
-  viewer.frameMap(
-    wholeLayer,
+  const edges: [number, number, number, number] = [
     (area.left - rect.left) / rect.width,
     (area.top - rect.top) / rect.height,
     (area.right - rect.left) / rect.width,
     (area.bottom - rect.top) / rect.height,
-  )
+  ]
+  if (target) viewer.locateAt(target[0], target[1], ...edges)
+  else viewer.frameMap(wholeLayer, ...edges)
   dirty = true
 }
 
@@ -472,13 +520,33 @@ function applyViewSettings(settings: ViewSettings = $state.snapshot(viewSettings
   closeSaveDialog()
   clearHover()
   if (!viewer) return
+  if (solo && stats) {
+    const group = solo.split('/')[0]
+    settings = { ...settings }
+    settings.groups = Object.fromEntries(
+      Object.keys(zh.display.groups).map((key) => [key, key === group]),
+    )
+    settings.types = Object.fromEntries(
+      Object.keys(stats.scene.type_counts).map((key) => [key, solo === group || key === solo]),
+    )
+  }
+  settingsStart ??= performance.now()
   viewer.apply(settings)
   dirty = true
 }
 
-function openInspector(tab: InspectorTab) {
+function setSolo(key: string | null) {
+  solo = key === solo ? null : key
+  applyViewSettings()
+}
+
+async function openInspector(tab: InspectorTab) {
   inspectorTab = tab
   panels?.openInspector()
+  if (tab === 'data') {
+    await tick()
+    await inspectorView?.showWarnings()
+  }
 }
 
 function toggleLighting() {
@@ -513,17 +581,24 @@ function closeSaveDialog(restoreFocus = false) {
   }
 }
 
-function toggleChrome() {
+function toggleChrome(fromMenu = false) {
+  if (menu?.matches(':popover-open')) menu.hidePopover()
+  nearRestore = false
+  menuHidden = fromMenu && !chromeHidden
   chromeHidden = !chromeHidden
   clearHover()
   clearTimeout(hintTimer)
   hintVisible = chromeHidden
   if (chromeHidden) {
-    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    previousFocus = fromMenu
+      ? menuButton
+      : document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null
     canvas?.focus({ preventScroll: true })
     hintTimer = setTimeout(() => {
       hintVisible = false
-    }, 2000)
+    }, 4000)
   } else if (previousFocus?.isConnected && previousFocus !== document.body) {
     const target = previousFocus
     void tick().then(() => target.focus({ preventScroll: true }))
@@ -532,6 +607,7 @@ function toggleChrome() {
 
 function openHelp() {
   heldKeys.clear()
+  menu?.hidePopover()
   helpDialog.showModal()
 }
 
@@ -544,11 +620,19 @@ function keyboard(event: KeyboardEvent) {
     event.ctrlKey ||
     event.metaKey ||
     imageDialog ||
-    helpDialog?.open ||
+    document.querySelector('dialog[open]') ||
     !ready ||
     rebuilding
   )
     return
+  if (menu?.matches(':popover-open')) {
+    if (event.key === 'Escape') {
+      menu.hidePopover()
+      menuButton.focus()
+      event.preventDefault()
+    }
+    return
+  }
   const target = event.target
   if (
     target instanceof HTMLElement &&
@@ -619,6 +703,7 @@ function layerKind(s: ExportSummary): string {
 }
 </script>
 
+<svelte:document onvisibilitychange={resumeDrawing} />
 <svelte:window onkeydown={keyboard} onkeyup={(event) => heldKeys.delete(event.key.toLowerCase())} onblur={() => heldKeys.clear()} onfocusin={() => heldKeys.clear()} />
 <section class="map-frame" style:--topbar-h={`${topbarHeight}px`}>
     <canvas
@@ -627,6 +712,7 @@ function layerKind(s: ExportSummary): string {
       use:mapInput
       class:dragging
       aria-label={zh.map.canvasLabel}
+      aria-describedby={chromeHidden && hintVisible ? 'map-restore-hint' : undefined}
       onpointerdown={onPointerDown}
       onpointermove={onPointerMove}
       onpointerup={onPointerUp}
@@ -645,7 +731,7 @@ function layerKind(s: ExportSummary): string {
         style:top={`${hover.y}px`}
       >
         {#if hover.object}
-          <strong>{objectTypeLabel(hover.object.type_key.slice(hover.object.group.length + 1))}</strong>
+          <strong>{pickedName(hover.object, summary.names, inspection?.objectNames)}</strong>
           <span>{objectGroupLabel(hover.object.group)} · {zh.map.hover.rawName} {hover.object.base_name}</span>
         {/if}
         {#if hover.sync}
@@ -687,7 +773,14 @@ function layerKind(s: ExportSummary): string {
         </button>
       {/if}
       <div class="band-tools">
-        <button class="tool help" type="button" bind:this={helpButton} aria-label={zh.map.shortcutHelp} aria-keyshortcuts="?" title={zh.map.shortcutHelp} onclick={openHelp}>?</button>
+        <button class="tool help" type="button" bind:this={menuButton} aria-label={zh.panels.menu} title={zh.panels.menu} popovertarget="map-menu">⋯</button>
+        <div class="map-menu" id="map-menu" popover="auto" bind:this={menu}>
+          <button onclick={openHelp}>{zh.map.shortcutHelp} <kbd>?</kbd></button>
+          <button onclick={() => toggleChrome(true)}>{zh.panels.hide} <kbd>H</kbd></button>
+          <label><input type="checkbox" bind:checked={debug} />{zh.panels.debug}</label>
+          <button onclick={() => { menu.hidePopover(); aboutDialog.showModal() }}>{zh.panels.about}</button>
+          <a href="https://github.com/Werewolf-Wu/cu-world-map" target="_blank" rel="noreferrer">{zh.app.source}</a>
+        </div>
         {#if stats?.lighting_available}
           <button
             type="button"
@@ -719,9 +812,11 @@ function layerKind(s: ExportSummary): string {
     {#snippet displayContent()}
       {#if stats}
         <DisplayPanel
+          names={summary.names} nameIndex={inspection?.objectNames}
           {stats}
           bind:query={objectQuery}
           onSearch={showSearchMatches}
+          {solo} onSolo={setSolo}
           client={summary.multiplayer?.role === 'client'}
         />
       {:else}
@@ -729,7 +824,7 @@ function layerKind(s: ExportSummary): string {
       {/if}
     {/snippet}
     {#snippet inspectorContent()}
-      <Inspector {summary} {stats} {selection} {fileName} {fileSize} bind:selectedTab={inspectorTab} />
+      <Inspector bind:this={inspectorView} {lastOpenError} {inspection} {solo} onSolo={setSolo} onFocus={() => frameMap(false)} onLocate={(x,y)=>frameMap(false,[x,y])} {debug} {frameMs} {summary} {stats} {selection} {fileName} {fileSize} bind:selectedTab={inspectorTab} />
     {/snippet}
     {#snippet railContent()}
       <ZoomControls
@@ -750,11 +845,13 @@ function layerKind(s: ExportSummary): string {
     <footer class="map-status" bind:this={statusBar}>
       <div class="map-hud">
         {#if stats}
+          <span>{zh.zoom.cell} {cursorBlock ? `${cursorBlock.x}, ${cursorBlock.y} · ${cursorBlock.block_name}` : '—, —'}{cursorLiquid ? ` · ${cursorLiquid}` : ''}{cursorObject ? ` · ${cursorObject}` : ''}</span>
           <span>{stats.pixels_per_unit.toFixed(2)} px/{zh.map.tileUnit}</span>
           {#if stats.lighting_available}
             <span>{viewSettings.lighting === 'game' ? zh.map.lighting : zh.map.unlit}</span>
           {/if}
-          {#if mode === 'wide'}
+          {#if debug}
+            <span>CPU {frameMs.toFixed(1)} ms</span><span>GPU {formatBytes(stats.gpu_buffer_bytes)}</span>
             <span>{stats.visible_chunks}/{stats.chunk_total} {zh.summary.fields.chunks}</span>
             <span>{formatCount(stats.scene.block_instances)} {zh.map.blockUnit}</span>
             <span>wasm {formatBytes(stats.wasm_memory_bytes)}</span>
@@ -771,10 +868,21 @@ function layerKind(s: ExportSummary): string {
       </span>
     </footer>
     </div>
-    {#if hintVisible}<span class="chrome-hint" role="status">{zh.panels.restoreHint}</span>{/if}
+    {#if chromeHidden}
+      <div class="restore-area">
+        <button type="button" id="map-restore-hint" class="chrome-hint tool" class:shown={hintVisible || menuHidden || nearRestore} onclick={() => toggleChrome()}>
+          {menuHidden ? zh.panels.restore : zh.panels.restoreHint}
+        </button>
+      </div>
+    {/if}
+    <dialog class="key-help" bind:this={aboutDialog} aria-labelledby="about-title" onclose={() => menuButton?.focus()}>
+      <h2 id="about-title">{zh.panels.about}</h2>
+      <p>{zh.app.title} · {version}</p><p>{zh.status.notice} <a href="https://github.com/Werewolf-Wu/cu-world-map" target="_blank" rel="noreferrer">{zh.status.sourceAndLicense}</a></p>
+      <button type="button" class="tool" onclick={() => aboutDialog.close()}>{zh.map.closeDialog}</button>
+    </dialog>
     <dialog class="key-help" bind:this={helpDialog} aria-labelledby="key-title" onclose={() => {
       if (chromeHidden) canvas?.focus()
-      else if (document.activeElement === document.body) helpButton?.focus()
+      else if (document.activeElement === document.body) menuButton?.focus()
     }}>
       <h2 id="key-title">{zh.map.shortcutHelp}</h2>
       <dl>
@@ -809,15 +917,14 @@ function layerKind(s: ExportSummary): string {
 </section>
 
 <style>
-  .chrome-hint {
-    position: absolute;
-    bottom: 12px;
-    right: 12px;
-    padding: 6px 12px;
-    background: var(--surface);
-    color: var(--text);
-    pointer-events: none;
-  }
+  .restore-area { position: absolute; right: 0; bottom: 0; padding: 12px; pointer-events: none; }
+  .chrome-hint { background: var(--surface); opacity: 0; transition: opacity .2s; pointer-events: none; }
+  .chrome-hint.shown, .chrome-hint:focus-visible { opacity: 1; pointer-events: auto; }
+  .map-menu { position: fixed; inset: var(--top) 8px auto auto; margin: 0; padding: 4px; min-width: 12rem; border: 1px solid var(--border); color: var(--text); background: var(--surface); }
+  .map-menu:popover-open { display: grid; }
+  .map-menu :is(button, label, a) { display: flex; align-items: center; gap: 6px; min-height: 34px; padding: 5px 10px; border: 0; color: var(--text); background: transparent; font: inherit; font-size: .85rem; text-align: left; cursor: pointer; }
+  .map-menu :is(button, label, a):hover { background: var(--surface-2); }
+  .map-menu kbd { margin-left: auto; color: var(--muted); }
   .key-help {
     width: min(25rem, 92vw);
     max-height: 90dvh;
@@ -862,7 +969,7 @@ function layerKind(s: ExportSummary): string {
     background: var(--bg);
   }
 
-  .map-frame :global(canvas) {
+  .map-frame > :global(canvas) {
     display: block;
     width: 100%;
     height: 100%;
@@ -870,7 +977,7 @@ function layerKind(s: ExportSummary): string {
     touch-action: none;
   }
 
-  .map-frame :global(canvas.dragging) {
+  .map-frame > :global(canvas.dragging) {
     cursor: grabbing;
   }
 

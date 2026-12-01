@@ -59,9 +59,40 @@ pub struct ManifestFile {
     pub count: Option<u64>,
 }
 
+/// References keep the exact namespace and key used by the game.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NameRef {
+    pub ns: Option<String>,
+    pub key: Option<String>,
+    pub id: Option<String>,
+    pub text: Option<String>,
+    #[serde(rename = "mod")]
+    pub mod_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NameEntry {
+    pub text: String,
+    #[serde(default)]
+    pub missing: bool,
+    pub from: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ExportNames {
+    pub language: Option<String>,
+    pub language_name: Option<String>,
+    pub language_version: Option<String>,
+    #[serde(default)]
+    pub entries: BTreeMap<String, BTreeMap<String, NameEntry>>,
+    #[serde(default)]
+    pub fluids: BTreeMap<String, NameRef>,
+}
+
 /// `world.json`, including the fields needed by the renderer later.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct World {
+    pub names: Option<ExportNames>,
     pub layer: Layer,
     pub size: WorldSize,
     #[serde(default)]
@@ -121,6 +152,7 @@ pub struct MultiplayerPlayer {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Layer {
+    pub title_ref: Option<NameRef>,
     pub index: i32,
     #[serde(default)]
     pub title: String,

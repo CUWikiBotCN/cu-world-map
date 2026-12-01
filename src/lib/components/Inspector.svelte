@@ -1,13 +1,23 @@
 <script lang="ts">
+import { tick } from 'svelte'
 import type { ExportSummary, PickResult, ViewerStats } from '../../types'
 import { formatBytes, formatCount, formatTimestamp } from '../format'
-import { knownObjectLabel, objectGroupLabel, objectTypeLabel } from '../object-labels'
+import type { InspectionData } from '../inspection'
+import { knownObjectLabel, nameEntry, nameSource } from '../object-labels'
 import type { InspectorTab } from '../panel-layout'
 import { updateViewSettings, viewSettings } from '../stores/view-settings.svelte'
 import { zh } from '../strings/zh'
-import SyncCellDetails from './SyncCellDetails.svelte'
+import SelectionDetails from './SelectionDetails.svelte'
 
 let {
+  inspection,
+  lastOpenError,
+  solo,
+  onSolo,
+  onLocate,
+  onFocus,
+  debug,
+  frameMs,
   summary,
   stats,
   selection,
@@ -15,6 +25,14 @@ let {
   fileSize,
   selectedTab = $bindable('layer'),
 }: {
+  inspection?: InspectionData
+  lastOpenError: string
+  solo: string | null
+  onSolo: (key: string) => void
+  onLocate: (x: number, y: number) => void
+  onFocus: () => void
+  debug: boolean
+  frameMs: number
   summary: ExportSummary
   stats: ViewerStats | null
   selection: PickResult | null
@@ -24,10 +42,31 @@ let {
   selectedTab?: InspectorTab
 } = $props()
 
+let warningHeading = $state<HTMLElement>()
+let resourceWarning = $state('')
+$effect(() => {
+  void summary
+  resourceWarning = ''
+})
+export async function showWarnings(message = '') {
+  resourceWarning = message
+  selectedTab = 'data'
+  await tick()
+  warningHeading?.focus({ preventScroll: true })
+  warningHeading?.scrollIntoView({ block: 'nearest' })
+}
 let unnamedTypes = $derived(
-  Object.entries(stats?.scene.type_counts ?? {}).filter(
-    ([key]) => !knownObjectLabel(key.slice(key.indexOf('/') + 1)),
-  ),
+  Object.entries(stats?.scene.type_counts ?? {}).filter(([key]) => {
+    const identity = key.slice(key.indexOf('/') + 1)
+    const type = inspection?.objectNames.types.get(identity)
+    if (!type || !summary.names) return !knownObjectLabel(identity)
+    const entry = nameEntry(summary.names, type.ref)
+    return (
+      (!entry?.text || entry.missing) &&
+      !knownObjectLabel(type.ref.key || '') &&
+      !Array.from(type.prefabs).some((name) => knownObjectLabel(name))
+    )
+  }),
 )
 
 type Tab = InspectorTab
@@ -139,6 +178,8 @@ function syncStatus(state: string): string {
     {#if tab === 'layer'}
       <p class="eyebrow">{zh.map.layerPrefix} {summary.layer.index} {zh.map.layerSuffix} · {layerKind(summary)}</p>
       <h2>{summary.layer.title}</h2>
+      {#if summary.names}<p class="meta">导出语言 · {summary.names.language_name} {summary.names.language}
+        {#if summary.layer.title_ref} · {nameSource(summary.names, summary.layer.title_ref)}{/if}</p>{/if}
       <dl>
         <dt>{zh.summary.fields.map}</dt>
         <dd>{summary.size.width} × {summary.size.height} {zh.map.tileUnit}</dd>
@@ -148,7 +189,7 @@ function syncStatus(state: string): string {
           {summary.size.chunk_size} {zh.map.tileUnit}
         </dd>
         <dt>{zh.summary.fields.camera}</dt>
-        <dd>{cameraLabel(summary)}</dd>
+        <dd>{cameraLabel(summary)} {#if summary.camera}<button onclick={onFocus}>{zh.zoom.focusCamera}</button>{/if}</dd>
         {#if stats}
           <dt>{zh.inspector.visibleChunks}</dt>
           <dd>{stats.visible_chunks}/{stats.chunk_total}</dd>
@@ -167,7 +208,7 @@ function syncStatus(state: string): string {
         {/if}
       </dl>
       {#if summary.warnings.length}
-        <button type="button" class="warn" onclick={() => (selectedTab = 'data')}>
+        <button type="button" class="warn" onclick={() => showWarnings()}>
           {summary.warnings.length} {zh.summary.warningCountSuffix}
         </button>
       {/if}
@@ -176,35 +217,13 @@ function syncStatus(state: string): string {
       {#if !selection}
         <p class="hint">{zh.inspector.selectionHint}</p>
       {:else}
-        {#if selection.block}
-          <div class="card">
-            <span class="eyebrow">{zh.inspector.block} · {selection.block.x}, {selection.block.y}</span>
-            <strong>{selection.block.block_name}</strong>
-            <span class="mono">id {selection.block.block_id}</span>
-            {#if selection.block.liquid}
-              <span class="mono">{zh.map.liquids} {selection.block.liquid}</span>
-            {/if}
-          </div>
-        {:else}
-          <p class="hint">{zh.inspector.noBlock}</p>
-        {/if}
-        {#if viewSettings.syncOverlay && selection.sync}
-          <div class="card">
-            <SyncCellDetails cell={selection.sync} />
-          </div>
-        {/if}
-        {#if selection.objects.length}
-          <h3>{zh.inspector.objects} {selection.objects.length}</h3>
-          {#each selection.objects as object (object.id)}
-            <div class="card">
-              <span class="eyebrow">{objectGroupLabel(object.group)} · {object.base_name}</span>
-              <strong>{objectTypeLabel(object.type_key.slice(object.group.length + 1))}</strong>
-              <span class="mono">{object.name} · id {object.id} · {object.x.toFixed(1)}, {object.y.toFixed(1)}</span>
-            </div>
-          {/each}
-        {/if}
+        {#key selection}<SelectionDetails names={summary.names} {selection} data={inspection} size={summary.size} {solo} {onSolo} {onLocate} onWarnings={showWarnings}/>{/key}
       {/if}
     {:else if tab === 'data'}
+      {#if lastOpenError}
+        <h3>{zh.open.failed}</h3>
+        <p>{lastOpenError}</p>
+      {/if}
       <h3>{zh.inspector.exportTitle}</h3>
       <p class="meta">
         {fileName} · {formatBytes(fileSize)} · {zh.summary.uncompressed} {formatBytes(summary.files.uncompressed_bytes)}
@@ -266,8 +285,10 @@ function syncStatus(state: string): string {
         </ul>
       {/if}
 
-      {#if summary.warnings.length}
-        <h3>{zh.inspector.warnings}</h3>
+      {#if debug && stats}<h3>{zh.panels.debug}</h3><p>CPU {frameMs.toFixed(1)} ms · wasm {formatBytes(stats.wasm_memory_bytes)} · GPU {formatBytes(stats.gpu_buffer_bytes)} · {stats.visible_chunks}/{stats.chunk_total} {zh.summary.fields.chunks}</p>{/if}
+      {#if summary.warnings.length || resourceWarning}
+        <h3 bind:this={warningHeading} tabindex="-1">{zh.inspector.warnings}</h3>
+        {#if resourceWarning}<p>{resourceWarning}</p>{/if}
         <ul class="warnings">
           {#each summary.warnings as warning}
             <li>{warning}</li>
@@ -627,31 +648,6 @@ function syncStatus(state: string): string {
     margin-top: 0.2rem;
     font-family: var(--mono);
     font-size: 0.75rem;
-  }
-
-  /* Picked block / objects: flat ledger entries separated by hairlines. */
-  .card {
-    display: grid;
-    gap: 0.15rem;
-    padding: 0.55rem 0;
-  }
-
-  .card + .card,
-  .hint + .card {
-    border-top: 1px solid var(--border);
-  }
-
-  .card strong {
-    font-size: 0.9375rem;
-    font-weight: 600;
-    overflow-wrap: anywhere;
-  }
-
-  .mono {
-    color: var(--muted);
-    font-family: var(--mono);
-    font-size: 0.75rem;
-    overflow-wrap: anywhere;
   }
 
   .hint {

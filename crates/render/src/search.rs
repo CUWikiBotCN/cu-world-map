@@ -139,6 +139,9 @@ pub(crate) struct SearchOverlay {
 }
 
 impl SearchOverlay {
+    pub(crate) fn buffer_bytes(&self) -> u64 {
+        self.camera.size() + self.instances.as_ref().map_or(0, wgpu::Buffer::size)
+    }
     pub fn new(device: &wgpu::Device, scene: &Scene, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("search.wgsl"));
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

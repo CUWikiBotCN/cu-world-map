@@ -2,6 +2,7 @@
 
 import type { ExportSummary } from '../types'
 import init, { CuExport, type WorkerScene, wasmMemoryBytes } from '../wasm/cu_world_map_web.js'
+import { inspectionData } from './inspection'
 import type { SceneRequest, SceneResponse } from './scene-wire'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
@@ -44,29 +45,42 @@ async function loadScene({ zip, configText, buildScene, settle }: SceneRequest) 
       buildStart = performance.now()
       scene = handle.buildScene(settle)
       buildEnd = performance.now()
+      worker.postMessage({ type: 'packing' } satisfies SceneResponse)
+      const packStart = performance.now()
+      const regions = scene.spriteRegions()
+      const [header, buffers] = scene.pack() as [
+        { atlas_width: number; atlas_pixels: number; warnings: string[] },
+        Uint8Array<ArrayBuffer>[],
+      ]
+      const inspection = inspectionData(
+        handle,
+        header.warnings,
+        buffers[header.atlas_pixels],
+        header.atlas_width,
+        regions,
+      )
+      const packEnd = performance.now()
+      const transfer = [...buffers, inspection.rows, inspection.xform].map(
+        (buffer) => buffer.buffer,
+      )
+      const payloadBytes = transfer.reduce((total, buffer) => total + buffer.byteLength, 0)
+      const workerWasmBytes = wasmMemoryBytes()
+      worker.postMessage(
+        {
+          type: 'scene',
+          parts: { header, buffers, inspection },
+          timeOrigin,
+          buildScene: { start: buildStart, end: buildEnd },
+          pack: { start: packStart, end: packEnd },
+          payloadBytes,
+          workerWasmBytes,
+          sentAt: performance.now(),
+        } satisfies SceneResponse,
+        transfer,
+      )
     } finally {
       handle.free()
     }
-
-    const packStart = performance.now()
-    const [header, buffers] = scene.pack() as [unknown, Uint8Array<ArrayBuffer>[]]
-    const packEnd = performance.now()
-    const transfer = buffers.map((buffer) => buffer.buffer)
-    const payloadBytes = transfer.reduce((total, buffer) => total + buffer.byteLength, 0)
-    const workerWasmBytes = wasmMemoryBytes()
-    worker.postMessage(
-      {
-        type: 'scene',
-        parts: { header, buffers },
-        timeOrigin,
-        buildScene: { start: buildStart, end: buildEnd },
-        pack: { start: packStart, end: packEnd },
-        payloadBytes,
-        workerWasmBytes,
-        sentAt: performance.now(),
-      } satisfies SceneResponse,
-      transfer,
-    )
   } catch (cause) {
     worker.postMessage({
       type: 'error',

@@ -191,6 +191,10 @@ pub(crate) struct SyncTrustLayer {
 }
 
 impl SyncTrustLayer {
+    pub(crate) fn buffer_bytes(&self) -> u64 {
+        self.rectangles.size()
+    }
+
     pub(crate) fn new(
         device: &wgpu::Device,
         grid: &SyncGrid,

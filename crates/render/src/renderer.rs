@@ -2104,6 +2104,44 @@ impl Renderer {
         }
     }
 
+    /// Bytes of live GPU buffers owned by the renderer, excluding textures and driver allocations.
+    pub fn buffer_bytes(&self) -> u64 {
+        let fixed = [
+            &self.uniforms,
+            &self.wwmr_uniform,
+            &self.light_uniform,
+            &self.volume_uniform,
+            &self.post_uniform,
+            &self.post_bloom_uniform,
+            &self.visibility_buffer,
+            &self.object_visibility_buffer,
+            &self.backdrop,
+        ];
+        let optional = [
+            &self.backgrounds,
+            &self.below,
+            &self.above,
+            &self.host_synced,
+            &self.light_instances,
+            &self.volume_instances,
+        ];
+        fixed
+            .into_iter()
+            .chain(optional.into_iter().filter_map(Option::as_ref))
+            .chain(self.chunks.iter().filter_map(|chunk| chunk.buffer.as_ref()))
+            .map(wgpu::Buffer::size)
+            .sum::<u64>()
+            + self
+                .wallholes
+                .as_ref()
+                .map_or(0, |w| w.sky_instances.size() + w.flat_instances.size())
+            + self.bloom.as_ref().map_or(0, |b| {
+                b.prefilter_uniform.size() + b.blur_h_uniform.size() + b.blur_v_uniform.size()
+            })
+            + self.search.buffer_bytes()
+            + self.sync_trust.as_ref().map_or(0, |s| s.buffer_bytes())
+    }
+
     pub fn set_search_types(&mut self, keys: &[String]) -> bool {
         self.search.set_types(keys, &self.type_meta)
     }
@@ -2126,6 +2164,7 @@ impl Renderer {
             world_y,
             Some((&visible_types, &visible_objects)),
             settings.sync_overlay,
+            usize::MAX,
         )
     }
 
@@ -2134,13 +2173,19 @@ impl Renderer {
         &self,
         world: [f32; 2],
         include_objects: bool,
+        max_hits: usize,
     ) -> crate::pick::PickResult {
         let visibility = include_objects.then_some((
             self.visible_types.as_slice(),
             self.visible_objects.as_slice(),
         ));
-        self.pick_index
-            .pick_layers(world[0], world[1], visibility, self.show_sync_trust)
+        self.pick_index.pick_layers(
+            world[0],
+            world[1],
+            visibility,
+            self.show_sync_trust,
+            max_hits,
+        )
     }
 
     pub fn set_layers(&mut self, world: bool, player: bool, scene: bool) {

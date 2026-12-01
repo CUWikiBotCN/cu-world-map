@@ -45,6 +45,7 @@ pub struct PickBlock {
     pub block_id: u16,
     pub block_name: String,
     pub liquid: Option<String>,
+    pub fluid_value: u8,
 }
 
 #[derive(Debug, Serialize)]
@@ -123,6 +124,7 @@ impl PickIndex {
             world_y,
             Some((visible_types, visible_objects)),
             false,
+            usize::MAX,
         )
     }
 
@@ -132,6 +134,7 @@ impl PickIndex {
         world_y: f32,
         visibility: Option<(&[u32], &[u32])>,
         include_sync: bool,
+        max_hits: usize,
     ) -> PickResult {
         let block_x = (world_x + self.half_width).floor() as i32;
         let block_y = (world_y + self.half_height).floor() as i32;
@@ -145,12 +148,6 @@ impl PickIndex {
         } else {
             None
         };
-        let Some((visible_types, visible_objects)) = visibility else {
-            return PickResult {
-                sync,
-                ..Default::default()
-            };
-        };
         let block = self
             .block_at(block_x, block_y)
             .map(|(block_id, fluid)| PickBlock {
@@ -162,11 +159,19 @@ impl PickIndex {
                     .get(block_id as usize)
                     .cloned()
                     .unwrap_or_else(|| format!("#{block_id}")),
+                fluid_value: fluid,
                 liquid: (fluid > 0)
                     .then(|| self.liquid_names.get(fluid as usize - 1).cloned())
                     .flatten(),
             });
 
+        let Some((visible_types, visible_objects)) = visibility else {
+            return PickResult {
+                block,
+                sync,
+                ..Default::default()
+            };
+        };
         let chunk = (
             (block_x / self.chunk_size.max(1) as i32),
             (block_y / self.chunk_size.max(1) as i32),
@@ -189,9 +194,12 @@ impl PickIndex {
         }
         candidates.sort_by_key(|object| (object.key, object.tie));
         candidates.reverse();
+        // Several visible sprite children can identify the same named root.
+        let mut seen = std::collections::HashSet::new();
         let objects = candidates
             .into_iter()
-            .take(8)
+            .filter(|object| max_hits == 1 || seen.insert(object.raw_id))
+            .take(max_hits)
             .map(|object| PickObjectView {
                 id: object.raw_id,
                 name: object.name.clone(),
@@ -271,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_only_hover_skips_object_and_block_details() {
+    fn cursor_reads_block_and_sync_without_object_hits() {
         let mut index = index();
         let sync = serde_json::from_value(serde_json::json!({
             "role":"client", "sync_chunk_tiles":3, "grid":[3,3],
@@ -279,12 +287,12 @@ mod tests {
         }))
         .unwrap();
         index.sync = crate::sync_trust::SyncGrid::build(&sync, index.width, index.height);
-        let result = index.pick_layers(0., 0., None, true);
-        assert!(result.objects.is_empty() && result.block.is_none());
+        let result = index.pick_layers(0., 0., None, true, 1);
+        assert!(result.objects.is_empty() && result.block.is_some());
         assert!(result.sync.unwrap().in_region);
         // The last chunk extends one tile past the map edge.
-        assert!(index.pick_layers(4., 0., None, true).sync.is_none());
-        let full = index.pick_layers(0., 0., Some((&[0b11], &[0b1000_0000])), true);
+        assert!(index.pick_layers(4., 0., None, true, 1).sync.is_none());
+        let full = index.pick_layers(0., 0., Some((&[0b11], &[0b1000_0000])), true, usize::MAX);
         assert_eq!(full.objects.len(), 1);
         assert!(full.block.is_some() && full.sync.is_some());
     }

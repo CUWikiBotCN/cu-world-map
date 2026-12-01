@@ -3,7 +3,7 @@ import init, { createViewerFromSceneParts, type MapViewer } from '../wasm/cu_wor
 import { loadObjectLabels } from './object-labels'
 import type { SceneParts, SceneRequest, SceneResponse, WorkerPhase } from './scene-wire'
 
-export type { MapViewer } from '../wasm/cu_world_map_web.js'
+export { DrawOutcome, type MapViewer } from '../wasm/cu_world_map_web.js'
 
 let initialized: Promise<unknown> | null = null
 let groupConfig: Promise<string> | null = null
@@ -12,12 +12,27 @@ interface LoadOptions {
   buildScene?: boolean
   settle?: boolean
   signal?: AbortSignal
-  onSummary?: (summary: ExportSummary) => void
+  onProgress?: (phase: 'building' | 'packing') => void
 }
 
 export interface LoadedExport {
   summary: ExportSummary
   scene: SceneParts | null
+}
+
+/** Abort the disk read too, including when a newer drop supersedes a large file. */
+export function readExportFile(file: File, signal: AbortSignal): Promise<Uint8Array> {
+  signal.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    const abort = () => reader.abort()
+    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer))
+    reader.onerror = () => reject(reader.error)
+    reader.onabort = () => reject(signal.reason)
+    reader.onloadend = () => signal.removeEventListener('abort', abort)
+    signal.addEventListener('abort', abort, { once: true })
+    reader.readAsArrayBuffer(file)
+  })
 }
 
 /** The group rules are deployed as data, so editing them needs no wasm rebuild. */
@@ -41,7 +56,7 @@ async function loadGroupConfig(): Promise<string> {
 /** Read the archive in a worker without detaching the caller's bytes. */
 export async function loadExport(
   bytes: Uint8Array,
-  { buildScene = true, settle = true, signal, onSummary }: LoadOptions = {},
+  { buildScene = true, settle = true, signal, onProgress }: LoadOptions = {},
 ): Promise<LoadedExport> {
   signal?.throwIfAborted()
   const [groups, labels] = await Promise.allSettled([loadGroupConfig(), loadObjectLabels()])
@@ -55,13 +70,13 @@ export async function loadExport(
   const configText = groups.status === 'fulfilled' ? groups.value : null
   signal?.throwIfAborted()
   const zip = new Uint8Array(bytes).buffer
-  return loadInWorker({ zip, configText, buildScene, settle }, warnings, onSummary, signal)
+  return loadInWorker({ zip, configText, buildScene, settle }, warnings, onProgress, signal)
 }
 
 async function loadInWorker(
   request: SceneRequest,
   warnings: string[],
-  onSummary: LoadOptions['onSummary'],
+  onProgress: LoadOptions['onProgress'],
   signal: AbortSignal | undefined,
 ): Promise<LoadedExport> {
   const worker = new Worker(new URL('./scene.worker.ts', import.meta.url), { type: 'module' })
@@ -79,13 +94,17 @@ async function loadInWorker(
             return
           }
 
+          if (data.type === 'packing') {
+            onProgress?.('packing')
+            return
+          }
           const offset = data.timeOrigin - performance.timeOrigin
           if (data.type === 'summary') {
             measureWorker('openZip', data.openZip, offset)
             measureWorker('summary', data.summarize, offset)
             summary = data.summary
             if (warnings.length) summary.warnings = [...(summary.warnings ?? []), ...warnings]
-            onSummary?.(summary)
+            if (request.buildScene) onProgress?.('building')
             if (!request.buildScene) resolve({ summary, scene: null })
             return
           }
@@ -100,6 +119,8 @@ async function loadInWorker(
             detail,
           })
           if (!summary) throw new Error('地图处理线程未返回导出信息')
+          const rendererWarnings = (data.parts.header as { warnings?: string[] }).warnings ?? []
+          summary.warnings = [...new Set([...summary.warnings, ...rendererWarnings])]
           resolve({ summary, scene: data.parts })
         } catch (cause) {
           reject(cause)
@@ -130,7 +151,10 @@ export async function createViewer(
   width: number,
   height: number,
 ): Promise<MapViewer> {
-  initialized ??= init()
+  initialized ??= init().catch((cause) => {
+    initialized = null
+    throw cause
+  })
   await initialized
   return createViewerFromSceneParts(scene.header, scene.buffers, canvas, width, height)
 }

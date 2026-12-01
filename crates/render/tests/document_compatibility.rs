@@ -236,3 +236,43 @@ fn optional_mod_and_sync_metadata_is_loaded_when_present() {
         Some([vec![None]].as_slice())
     );
 }
+
+#[test]
+fn localized_type_uses_current_id_for_counts_picks_and_highlights() {
+    let directory = DirectoryExport::synthetic();
+    let path = directory.path();
+    let mut world: Value =
+        serde_json::from_slice(&fs::read(path.join("world.json")).unwrap()).unwrap();
+    world["names"] = serde_json::json!({"language": "EN", "entries": {"buildings": {"Merchant": {"text": "Survivor"}}}});
+    directory.write("world.json", &serde_json::to_vec(&world).unwrap());
+    let rows = fs::read_to_string(path.join("objects.jsonl")).unwrap();
+    let mut updated = String::new();
+    for line in rows.lines() {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        if row["id"] == 1017 {
+            // Together can place a real named item in the scene category.
+            row["category"] = serde_json::json!("scene");
+            row["name_ref"] = serde_json::json!({"ns":"buildings","key":"Merchant","id":"Trader/2","text":"My label"});
+        }
+        updated.push_str(&row.to_string());
+        updated.push('\n');
+    }
+    directory.write("objects.jsonl", updated.as_bytes());
+    let export = Export::open_directory(path).unwrap();
+    let scene = build_scene(&export, &GroupRegistry::embedded()).unwrap();
+    let key = "containers/buildings/Trader/2";
+    assert_eq!(scene.stats.type_counts.get(key), Some(&1));
+    let hit = scene
+        .pick
+        .objects
+        .iter()
+        .find(|o| o.raw_id == 1017)
+        .unwrap();
+    assert_eq!(hit.type_key, key);
+    assert!(
+        scene
+            .search_roots
+            .iter()
+            .any(|root| root.type_id == hit.type_id)
+    );
+}

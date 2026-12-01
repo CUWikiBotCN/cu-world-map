@@ -1,6 +1,8 @@
 import type { ExportSummary } from '../types'
+import type { InspectionData } from './inspection'
 
 export interface SceneParts {
+  inspection?: InspectionData
   header: unknown
   buffers: Uint8Array<ArrayBuffer>[]
 }
@@ -18,6 +20,7 @@ export interface WorkerPhase {
 }
 
 export type SceneResponse =
+  | { type: 'packing' }
   | {
       type: 'summary'
       summary: ExportSummary

@@ -1,29 +1,32 @@
 <script lang="ts">
-import { onMount, untrack } from 'svelte'
+import { onMount, tick, untrack } from 'svelte'
 import DropOverlay from './lib/components/DropOverlay.svelte'
 import MapCanvas from './lib/components/MapCanvas.svelte'
 import OpenDialog from './lib/components/OpenDialog.svelte'
 import StatusBar from './lib/components/StatusBar.svelte'
 import TopBar from './lib/components/TopBar.svelte'
 import { dropFiles } from './lib/drop-files'
-import { loadExport } from './lib/export'
-import type { SceneParts } from './lib/scene-wire'
+import { loadExport, readExportFile } from './lib/export'
 import { setLiquidSettle, viewSettings } from './lib/stores/view-settings.svelte'
 import { zh } from './lib/strings/zh'
 import { detectWebgpu, type WebgpuStatus } from './lib/webgpu'
 import type { ExportSummary } from './types'
 
 let summary = $state<ExportSummary | null>(null)
-let scene = $state<SceneParts | null>(null)
-let sceneVersion = $state(0)
+let preview = $state.raw<ExportSummary | null>(null)
+const visibleSummary = $derived(summary ?? preview)
+let pending = $state.raw<AbortController | null>(null)
+let incomingName = $state('')
+let phase = $state('')
+let retryFile = $state.raw<File | null>(null)
 let fileName = $state('')
 let fileSize = $state(0)
 let error = $state('')
 let mapError = $state('')
-let busy = $state(false)
+let lastOpenError = $state('')
+const busy = $derived(pending !== null)
 let dropActive = $state(false)
 let webgpu = $state<WebgpuStatus>('checking')
-let viewerStartedAt = $state(0)
 let fileInput = $state<HTMLInputElement | null>(null)
 let mapCanvas = $state<ReturnType<typeof MapCanvas>>()
 let sourceBytes: Uint8Array | null = null
@@ -36,7 +39,10 @@ onMount(() => {
   void detectWebgpu().then((status) => {
     webgpu = status
   })
-  return abortRebuild
+  return () => {
+    pending?.abort()
+    abortRebuild()
+  }
 })
 
 $effect(() => {
@@ -73,7 +79,8 @@ async function rebuildScene(bytes: Uint8Array, settle: boolean) {
     const next = await loadExport(bytes, { settle, signal: controller.signal })
     if (controller.signal.aborted || viewSettings.liquids.settle !== settle) return
     if (!next.scene || !mapCanvas) throw new Error(zh.errors.canvasNotMounted)
-    mapCanvas.replaceScene(next.scene)
+    await mapCanvas.loadScene(next.scene, controller.signal)
+    controller.signal.throwIfAborted()
     summary = next.summary
     appliedSettle = settle
   } catch (cause) {
@@ -97,61 +104,79 @@ function onInput(event: Event) {
   void handleFile(target.files?.[0])
 }
 
+function cancelOpen() {
+  pending?.abort()
+  pending = null
+  preview = null
+  phase = ''
+}
+
 async function handleFile(file: File | undefined) {
-  if (!file || busy) return
+  if (!file) return
+  cancelOpen()
+  retryFile = null
+  incomingName = file.name
+  error = ''
   if (!file.name.toLowerCase().endsWith('.zip')) {
     error = zh.errors.exportFileRequired
+    lastOpenError = `${file.name} · ${error}`
     return
   }
 
-  busy = true
-  abortRebuild()
-  rebuildError = ''
-  sourceBytes = null
-  error = ''
-  mapError = ''
-  summary = null
-  scene = null
-  fileName = file.name
-  fileSize = file.size
-
   const startedAt = performance.now()
-  let handedOff = false
+  const controller = new AbortController()
+  const { signal } = controller
+  pending = controller
+  if (rebuild) {
+    abortRebuild()
+    requestedSettle = appliedSettle
+  }
+  phase = zh.open.reading
   try {
-    const bytes = new Uint8Array(await file.arrayBuffer())
+    const bytes = await readExportFile(file, signal)
+    signal.throwIfAborted()
     const settle = viewSettings.liquids.settle
-    const { scene: next } = await loadExport(bytes, {
+    phase = zh.open.unpacking
+    const next = await loadExport(bytes, {
       buildScene: webgpu !== 'missing',
       settle,
-      onSummary: (value) => {
-        summary = value
+      signal,
+      onProgress: (step) => {
+        if (!signal.aborted) phase = zh.open[step]
       },
     })
-    if (next === null || webgpu === 'missing') {
-      mapError = zh.errors.webgpuUnavailable
-      return
+    signal.throwIfAborted()
+    if (!next.scene && summary) throw new Error(zh.errors.webgpuUnavailable)
+    if (!summary) preview = next.summary
+    if (next.scene) {
+      phase = zh.open.uploading
+      await tick()
+      signal.throwIfAborted()
+      if (!mapCanvas) throw new Error(zh.errors.canvasNotMounted)
+      await mapCanvas.loadScene(next.scene, signal, startedAt)
+      signal.throwIfAborted()
     }
-    sourceBytes = bytes
-    appliedSettle = settle
-    requestedSettle = settle
-    viewerStartedAt = startedAt
-    scene = next
-    sceneVersion += 1
-    handedOff = true
+    summary = next.summary
+    lastOpenError = ''
+    fileName = file.name
+    fileSize = file.size
+    sourceBytes = next.scene ? bytes : null
+    requestedSettle = appliedSettle = settle
+    mapError = next.scene ? '' : zh.errors.webgpuUnavailable
+    rebuildError = ''
   } catch (cause) {
-    if (summary) {
-      mapError = errorText(cause)
-    } else {
+    if (!signal.aborted) {
       error = errorText(cause)
+      lastOpenError = `${file.name} · ${error}`
+      retryFile = file
     }
   } finally {
-    if (!handedOff) busy = false
+    if (pending === controller) {
+      pending = null
+      preview = null
+      phase = ''
+    }
   }
-}
-
-function handleStarted() {
-  busy = false
-  scene = null
 }
 
 function errorText(cause: unknown): string {
@@ -186,29 +211,27 @@ function onOpenShortcut(event: KeyboardEvent) {
     },
   }}
 >
-  {#if summary}
+  {#if visibleSummary}
     <MapCanvas
       bind:this={mapCanvas}
-      {scene}
-      {sceneVersion}
-      {summary}
+      summary={visibleSummary}
       {fileName}
       {fileSize}
-      startedAt={viewerStartedAt}
       onPick={openPicker}
-      onStarted={handleStarted}
       error={mapError}
+      {lastOpenError}
       rebuilding={rebuild !== null}
       {rebuildError}
       onCancelRebuild={cancelRebuild}
     />
   {:else}
     <TopBar {busy} onPick={openPicker} />
-    <OpenDialog {busy} {fileName} {error} {webgpu} />
   {/if}
 
-  {#if error && summary}
-    <p class="error floating" role="alert">{error}</p>
+  {#if !visibleSummary || busy || error}
+    <OpenDialog floating={!!visibleSummary} {phase} fileName={incomingName} {error} {webgpu}
+      onCancel={cancelOpen} onRetry={retryFile ? () => handleFile(retryFile!) : undefined}
+      onPick={openPicker} onDismiss={() => { error = ''; retryFile = null }} />
   {/if}
 
   <input
@@ -220,7 +243,7 @@ function onOpenShortcut(event: KeyboardEvent) {
     onchange={onInput}
   />
 
-  {#if !summary}
+  {#if !visibleSummary}
     <StatusBar {webgpu} />
   {/if}
 </main>
@@ -234,28 +257,6 @@ function onOpenShortcut(event: KeyboardEvent) {
     position: fixed;
     inset: 0;
     background: var(--bg);
-  }
-
-  .error {
-    margin: 1rem 0 0;
-    padding: 0.7rem 0.9rem;
-    border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
-    border-radius: 10px;
-    color: var(--error);
-    background: color-mix(in srgb, var(--error) 10%, transparent);
-    font-size: 0.9rem;
-  }
-
-  .error.floating {
-    position: fixed;
-    bottom: calc(32px + 12px);
-    left: 50%;
-    z-index: 20;
-    width: max-content;
-    max-width: min(90vw, 34rem);
-    margin: 0;
-    transform: translateX(-50%);
-    background: rgb(20 10 12 / 94%);
   }
 
 </style>

@@ -113,6 +113,7 @@ pub struct Scene {
     pub atlas_width: u32,
     pub atlas_height: u32,
     pub atlas_pixels: Vec<u8>,
+    pub sprite_regions: BTreeMap<String, [u32; 4]>,
     pub white_uv: [f32; 4],
     pub chunks: Vec<ChunkInstances>,
     pub backgrounds: Vec<Instance>,
@@ -404,10 +405,20 @@ fn build_scene_inner(
     } else {
         HashSet::new()
     };
-    let (types, object_types) = build_type_table(objects, groups, &object_index);
+    let by_id: HashMap<_, _> = objects.iter().map(|o| (o.id, o)).collect();
+    let mut group_cache = HashMap::new();
+    for object in objects {
+        group_for(object.id, &by_id, groups, &mut group_cache);
+    }
+    let owners = if world.names.is_some() {
+        named_entity_owners(objects, &group_cache)
+    } else {
+        HashMap::new()
+    };
+    let (types, object_types) = build_type_table(objects, &group_cache, &owners, &object_index);
     let mut search_roots = Vec::new();
     let (group_counts, type_counts) =
-        collect_group_stats(objects, groups, &active_objects, |root| {
+        collect_group_stats(objects, &group_cache, &owners, &active_objects, |root| {
             let object_id = object_index[&root.id];
             search_roots.push(SearchRoot {
                 position: [root.position[0], root.position[1]],
@@ -1230,10 +1241,13 @@ fn build_scene_inner(
         let Some(record) = records_by_index.get(&object_id) else {
             continue;
         };
+        let owner = owners.get(&record.id);
+        let record = owner.unwrap_or(record);
         if matches!(
             record.category.as_str(),
-            "terrain" | "scene" | "ui" | "camera" | "overlay" | "fx"
-        ) || normalize_type_name(&record.base_name) == "wallholes"
+            "terrain" | "ui" | "camera" | "overlay" | "fx"
+        ) || (record.category == "scene" && owner.is_none())
+            || normalize_type_name(&record.base_name) == "wallholes"
         {
             continue;
         }
@@ -1423,6 +1437,17 @@ fn build_scene_inner(
         pick,
         atlas_width: atlas.width,
         atlas_height: atlas.height,
+        sprite_regions: sprite_refs
+            .iter()
+            .map(|(key, sprite)| {
+                let x = (sprite.uv[0] * atlas.width as f32).floor() as u32;
+                let y = (sprite.uv[3] * atlas.height as f32).floor() as u32;
+                (
+                    key.clone(),
+                    [x, y, sprite.source_size[0], sprite.source_size[1]],
+                )
+            })
+            .collect(),
         atlas_pixels: atlas.pixels,
         white_uv,
         chunks,
@@ -1957,21 +1982,68 @@ fn build_active_map(objects: &[ObjectRecord]) -> HashMap<i64, bool> {
     active
 }
 
+/// A sprite child inherits its entity's filter and pick identity within the same display group.
+fn named_entity_owners<'a>(
+    objects: &'a [ObjectRecord],
+    groups: &HashMap<i64, Option<String>>,
+) -> HashMap<i64, &'a ObjectRecord> {
+    let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut owners = HashMap::new();
+    let mut pending = Vec::new();
+    for object in objects {
+        if let Some(parent) = object.parent {
+            children.entry(parent).or_default().push(object.id);
+        }
+        if object.name_ref.as_ref().is_some_and(|reference| {
+            reference.ns.as_deref().is_some_and(|ns| !ns.is_empty())
+                && reference.key.as_deref().is_some_and(|key| !key.is_empty())
+        }) {
+            owners.insert(object.id, object);
+            pending.push((object.id, object));
+        }
+    }
+    while let Some((parent, owner)) = pending.pop() {
+        for &child in children.get(&parent).into_iter().flatten() {
+            if groups.get(&child) == groups.get(&parent)
+                && let std::collections::hash_map::Entry::Vacant(entry) = owners.entry(child)
+            {
+                entry.insert(owner);
+                pending.push((child, owner));
+            }
+        }
+    }
+    owners
+}
+
+fn type_key(group: &str, object: &ObjectRecord, owners: &HashMap<i64, &ObjectRecord>) -> String {
+    if let Some(reference) = owners
+        .get(&object.id)
+        .and_then(|owner| owner.name_ref.as_ref())
+        && let (Some(ns), Some(key)) = (&reference.ns, &reference.key)
+    {
+        let id = reference
+            .id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key);
+        return format!("{group}/{ns}/{id}");
+    }
+    format!("{group}/{}", normalize_type_name(&object.base_name))
+}
+
 fn build_type_table(
     objects: &[ObjectRecord],
-    groups: &GroupRegistry,
+    groups: &HashMap<i64, Option<String>>,
+    owners: &HashMap<i64, &ObjectRecord>,
     object_index: &HashMap<i64, u32>,
 ) -> (Vec<TypeMeta>, HashMap<u32, u32>) {
-    let by_id: HashMap<i64, &ObjectRecord> =
-        objects.iter().map(|object| (object.id, object)).collect();
-    let mut cache: HashMap<i64, Option<String>> = HashMap::new();
-    let mut groups_by_key: BTreeMap<String, String> = BTreeMap::new();
+    let mut groups_by_key = BTreeMap::new();
     for object in objects {
-        let Some(group) = group_for(object.id, &by_id, groups, &mut cache) else {
-            continue;
-        };
-        let key = format!("{group}/{}", normalize_type_name(&object.base_name));
-        groups_by_key.entry(key).or_insert(group);
+        if let Some(Some(group)) = groups.get(&object.id) {
+            groups_by_key
+                .entry(type_key(group, object, owners))
+                .or_insert_with(|| group.clone());
+        }
     }
 
     let mut types = vec![TypeMeta {
@@ -1992,8 +2064,8 @@ fn build_type_table(
     let object_types = objects
         .iter()
         .filter_map(|object| {
-            let group = group_for(object.id, &by_id, groups, &mut cache)?;
-            let key = format!("{group}/{}", normalize_type_name(&object.base_name));
+            let group = groups.get(&object.id)?.as_ref()?;
+            let key = type_key(group, object, owners);
             let index = object_index.get(&object.id)?;
             ids.get(&key).map(|id| (*index, *id))
         })
@@ -2003,7 +2075,8 @@ fn build_type_table(
 
 fn collect_group_stats(
     objects: &[ObjectRecord],
-    groups: &GroupRegistry,
+    groups: &HashMap<i64, Option<String>>,
+    owners: &HashMap<i64, &ObjectRecord>,
     active: &HashMap<i64, bool>,
     mut record_root: impl FnMut(&ObjectRecord),
 ) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
@@ -2014,8 +2087,6 @@ fn collect_group_stats(
         "UnityEngine.Tilemaps.Tilemap",
     ];
 
-    let by_id: HashMap<i64, &ObjectRecord> =
-        objects.iter().map(|object| (object.id, object)).collect();
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
     for object in objects {
         if let Some(parent) = object.parent {
@@ -2037,7 +2108,6 @@ fn collect_group_stats(
         has_render.insert(object.id, own || child);
     }
 
-    let mut group_cache: HashMap<i64, Option<String>> = HashMap::new();
     let mut group_counts = BTreeMap::new();
     let mut type_counts = BTreeMap::new();
     for object in objects {
@@ -2046,22 +2116,20 @@ fn collect_group_stats(
         {
             continue;
         }
-        let Some(group) = group_for(object.id, &by_id, groups, &mut group_cache) else {
+        let Some(Some(group)) = groups.get(&object.id) else {
             continue;
         };
         let parent_group = object
             .parent
-            .and_then(|parent| group_for(parent, &by_id, groups, &mut group_cache));
-        if parent_group.as_deref() == Some(group.as_str()) {
+            .and_then(|parent| groups.get(&parent))
+            .and_then(Option::as_ref);
+        if parent_group == Some(group) && owners.get(&object.id).is_none_or(|o| o.id != object.id) {
             continue;
         }
         *group_counts.entry(group.clone()).or_insert(0) += 1;
         record_root(object);
         *type_counts
-            .entry(format!(
-                "{group}/{}",
-                normalize_type_name(&object.base_name)
-            ))
+            .entry(type_key(group, object, owners))
             .or_insert(0) += 1;
     }
     (group_counts, type_counts)
@@ -3083,6 +3151,7 @@ mod tests {
             name: String::new(),
             parent,
             base_name: String::new(),
+            name_ref: None,
             category: category.to_owned(),
             active_self: None,
             active_in_hierarchy: true,
