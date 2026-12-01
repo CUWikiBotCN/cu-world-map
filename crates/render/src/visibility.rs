@@ -35,11 +35,20 @@ pub fn object_bits(
         ObserverMode::Show => false,
         ObserverMode::Auto => observer_default_hidden,
     };
+    let hide_source = |object: &ObjectMeta| {
+        object.world
+            && match settings.object_source {
+                cu_world_map_core::ObjectSource::All => false,
+                cu_world_map_core::ObjectSource::HostSynced => !object.net_synced,
+                cu_world_map_core::ObjectSource::Local => object.net_synced,
+            }
+    };
 
     for object in objects {
         if (hide_inactive && object.inactive_by)
             || (hide_other && object.other_player)
             || (hide_observer && object.observer)
+            || hide_source(object)
         {
             hidden[object.id as usize] = true;
         }
@@ -163,6 +172,24 @@ mod tests {
                 observer: true,
                 ..Default::default()
             },
+            ObjectMeta {
+                id: 5,
+                world: true,
+                net_synced: true,
+                ..Default::default()
+            },
+            ObjectMeta {
+                id: 6,
+                world: true,
+                net_synced: false,
+                ..Default::default()
+            },
+            ObjectMeta {
+                id: 7,
+                world: false,
+                net_synced: true,
+                ..Default::default()
+            },
         ]
     }
 
@@ -197,5 +224,21 @@ mod tests {
         settings.observer = ObserverMode::Hide;
         let bits = object_bits(&settings, &objects(), false);
         assert_eq!(bits[0] & (1 << 4), 0);
+    }
+
+    #[test]
+    fn object_source_filters_only_world_objects() {
+        let mut settings = defaults();
+        settings.object_source = cu_world_map_core::ObjectSource::HostSynced;
+        let bits = object_bits(&settings, &objects(), false);
+        assert_eq!(bits[0] & (1 << 5), 1 << 5);
+        assert_eq!(bits[0] & (1 << 6), 0);
+        assert_eq!(bits[0] & (1 << 7), 1 << 7);
+
+        settings.object_source = cu_world_map_core::ObjectSource::Local;
+        let bits = object_bits(&settings, &objects(), false);
+        assert_eq!(bits[0] & (1 << 5), 0);
+        assert_eq!(bits[0] & (1 << 6), 1 << 6);
+        assert_eq!(bits[0] & (1 << 7), 1 << 7);
     }
 }

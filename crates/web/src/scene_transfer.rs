@@ -275,7 +275,7 @@ struct ObjectRow {
     net_synced: u8,
     has_parent: u8,
     has_player_index: u8,
-    padding: u8,
+    world: u8,
 }
 
 impl From<&ObjectMeta> for ObjectRow {
@@ -289,6 +289,7 @@ impl From<&ObjectMeta> for ObjectRow {
             observer,
             active_self,
             net_synced,
+            world,
             player_index,
         } = *object;
         Self {
@@ -303,7 +304,7 @@ impl From<&ObjectMeta> for ObjectRow {
             net_synced: net_synced.into(),
             has_parent: parent.is_some().into(),
             has_player_index: player_index.is_some().into(),
-            padding: 0,
+            world: world.into(),
         }
     }
 }
@@ -319,6 +320,7 @@ impl From<ObjectRow> for ObjectMeta {
             observer: row.observer != 0,
             active_self: row.active_self != 0,
             net_synced: row.net_synced != 0,
+            world: row.world != 0,
             player_index: (row.has_player_index != 0).then_some(row.player_index),
         }
     }

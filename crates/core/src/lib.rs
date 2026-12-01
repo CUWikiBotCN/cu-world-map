@@ -24,7 +24,7 @@ pub use groups::{
 pub use model::*;
 pub use settings::{
     BackgroundSettings, InactiveObjects, LightingMode, LiquidSettings, LiquidShading, Minification,
-    ObserverMode, PostSettings, ViewSettings, WallholeMode, WwmrMode,
+    ObjectSource, ObserverMode, PostSettings, ViewSettings, WallholeMode, WwmrMode,
 };
 pub use summary::{Counts, ExportSummary, FileSummary, RenderSummary};
 

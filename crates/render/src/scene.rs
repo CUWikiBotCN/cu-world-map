@@ -205,6 +205,7 @@ pub struct ObjectMeta {
     pub observer: bool,
     pub active_self: bool,
     pub net_synced: bool,
+    pub world: bool,
     pub player_index: Option<i64>,
 }
 
@@ -1956,6 +1957,7 @@ fn build_object_meta(
                 observer,
                 active_self: object.active_self.unwrap_or(object.active_in_hierarchy),
                 net_synced: object.net_synced,
+                world: object.category == "world",
                 player_index: object.player.map(|player| player.index),
             })
         })
