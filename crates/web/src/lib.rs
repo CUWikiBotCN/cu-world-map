@@ -329,7 +329,15 @@ impl MapViewer {
     /// Return the block, liquid and topmost objects under a canvas pixel.
     pub fn pick(&self, x: f32, y: f32) -> Result<JsValue, JsValue> {
         let world = self.camera.screen_to_world([x, y]);
-        let result = self.renderer.pick(world[0], world[1], &self.settings);
+        let result = self.renderer.pick_displayed(world, true);
+        serde_wasm_bindgen::to_value(&result).map_err(to_js)
+    }
+
+    pub fn hover(&self, x: f32, y: f32) -> Result<JsValue, JsValue> {
+        let world = self.camera.screen_to_world([x, y]);
+        let result = self
+            .renderer
+            .pick_displayed(world, self.settings.object_hover);
         serde_wasm_bindgen::to_value(&result).map_err(to_js)
     }
 
@@ -337,6 +345,11 @@ impl MapViewer {
         let x = self.camera.viewport[0] * 0.5;
         let y = self.camera.viewport[1] * 0.5;
         self.zoom_at(factor, x, y);
+    }
+
+    #[wasm_bindgen(js_name = setSearchTypes)]
+    pub fn set_search_types(&mut self, keys: Vec<String>) -> bool {
+        self.renderer.set_search_types(&keys)
     }
 
     /// Apply the single UI-owned settings object. Replaces the per-control setters.

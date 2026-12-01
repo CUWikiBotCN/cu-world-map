@@ -137,3 +137,153 @@ impl HeadlessRenderer {
         Ok(pixels)
     }
 }
+
+#[test]
+fn object_search_rings_follow_the_camera_and_clear_completely() {
+    use cu_world_map_core::{Export, GroupRegistry};
+
+    let export = Export::open_zip(include_bytes!("../../../fixtures/synthetic.cuwe.zip")).unwrap();
+    let scene = crate::build_scene(&export, &GroupRegistry::embedded()).unwrap();
+    let key = "players/experiment".to_owned();
+    let player = scene
+        .search_roots
+        .iter()
+        .find(|root| scene.types[root.type_id as usize].key == key)
+        .unwrap();
+    let mut renderer = match HeadlessRenderer::new(&scene) {
+        Ok(renderer) => renderer,
+        Err(HeadlessError::Adapter(message) | HeadlessError::Device(message)) => {
+            eprintln!("skipping GPU search test: {message}");
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    for (zoom, post) in [(2., true), (12., false)] {
+        renderer.set_post_enabled(post);
+        let camera = ViewCamera::new(
+            [player.position[0] - 2., player.position[1]],
+            zoom,
+            [128., 128.],
+        );
+        let base = renderer.render(128, 128, &camera).unwrap();
+        renderer
+            .renderer
+            .set_search_types(std::slice::from_ref(&key));
+        let marked = renderer.render(128, 128, &camera).unwrap();
+        let [x, y] = camera.world_to_screen(player.position);
+        let pixel = (y as usize * 128 + x as usize + 5) * 4;
+        assert_ne!(marked[pixel..pixel + 3], base[pixel..pixel + 3]);
+        assert_eq!(marked[pixel], 255);
+        renderer.renderer.set_search_types(&[]);
+        assert_eq!(renderer.render(128, 128, &camera).unwrap(), base);
+    }
+}
+
+#[cfg(test)]
+mod sync_overlay_tests {
+    use super::*;
+    use crate::sync_trust::SyncGrid;
+    use cu_world_map_core::{Export, GroupRegistry, ViewSettings};
+    use std::sync::Arc;
+
+    fn with_sync_grid(tiles: serde_json::Value) -> Option<HeadlessRenderer> {
+        let export =
+            Export::open_zip(include_bytes!("../../../fixtures/synthetic.cuwe.zip")).unwrap();
+        let mut scene = crate::build_scene(&export, &GroupRegistry::embedded()).unwrap();
+        let sync = serde_json::from_value(serde_json::json!({
+            "role": "client", "grid": [4,4], "sync_chunk_tiles": 32,
+            "tiles": tiles, "fluid": {"regions": []}
+        }))
+        .unwrap();
+        scene.client_export = true;
+        Arc::make_mut(&mut scene.pick).sync = SyncGrid::build(&sync, scene.width, scene.height);
+        match HeadlessRenderer::new(&scene) {
+            Ok(renderer) => Some(renderer),
+            Err(HeadlessError::Adapter(message) | HeadlessError::Device(message)) => {
+                eprintln!("skipping GPU sync test: {message}");
+                None
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn unavailable_sync_log_draws_only_two_pixel_dashes_at_each_zoom() {
+        let Some(mut renderer) = with_sync_grid(serde_json::json!({
+            "region_now": {"x":2, "y":2, "w":1, "h":1}
+        })) else {
+            return;
+        };
+        let mut settings = ViewSettings::default();
+        settings.post.enabled = false;
+        for zoom in [1., 2.] {
+            let camera = ViewCamera::new([0., 0.], zoom, [256., 256.]);
+            settings.sync_overlay = false;
+            renderer.renderer.apply(&settings);
+            let base = renderer.render(256, 256, &camera).unwrap();
+            settings.sync_overlay = true;
+            renderer.renderer.apply(&settings);
+            let marked = renderer.render(256, 256, &camera).unwrap();
+            let changed = |x: usize, y: usize| {
+                let i = (y * 256 + x) * 4;
+                base[i..i + 3] != marked[i..i + 3]
+            };
+            // Left border at world x=0; four pixels up from the corner is a dash.
+            assert!(
+                !changed(127, 123) && changed(128, 123) && changed(129, 123) && !changed(130, 123)
+            );
+            assert!(!changed(128, 120) && !changed(140, 115));
+        }
+    }
+
+    #[test]
+    fn each_sync_band_blends_a_one_pixel_border_and_its_fill_at_each_zoom() {
+        let Some(mut renderer) = with_sync_grid(serde_json::json!({
+            "log": "installed",
+            "checked_seconds_ago": [[10,60],[61,null]],
+            "region_now": {"x":2, "y":2, "w":1, "h":1}
+        })) else {
+            return;
+        };
+        let mut settings = ViewSettings::default();
+        settings.post.enabled = false;
+        for zoom in [1., 2.] {
+            let camera = ViewCamera::new([-32., -32.], zoom, [256., 256.]);
+            settings.sync_overlay = false;
+            renderer.renderer.apply(&settings);
+            let base = renderer.render(256, 256, &camera).unwrap();
+            settings.sync_overlay = true;
+            renderer.renderer.apply(&settings);
+            let marked = renderer.render(256, 256, &camera).unwrap();
+            for (cx, cy, color, line, fill) in [
+                (0., 0., [0.10, 0.68, 0.24], 0.7, 0.22),
+                (0., 1., [0.95, 0.68, 0.08], 0.7, 0.22),
+                (1., 0., [0.22, 0.36, 0.51], 0.5, 0.18),
+                (1., 1., [0.40, 0.40, 0.40], 0.3, 0.08),
+            ] {
+                let [x, y] = camera.world_to_screen([-64. + cx * 32., -48. + cy * 32.]);
+                for (offset, alpha) in [(0, line), (1, fill)] {
+                    let i = (y as usize * 256 + x as usize + offset) * 4;
+                    for (channel, tint) in color.into_iter().enumerate() {
+                        let original = srgb_to_linear(base[i + channel]);
+                        let expected = original * (1. - alpha) + tint * alpha;
+                        let actual = srgb_to_linear(marked[i + channel]);
+                        assert!(
+                            (actual - expected).abs() < 0.012,
+                            "cell ({cx},{cy}), zoom {zoom}, x+{offset}, channel {channel}: {actual} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn srgb_to_linear(channel: u8) -> f32 {
+        let v = f32::from(channel) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+}

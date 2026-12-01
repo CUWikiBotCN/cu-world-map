@@ -164,6 +164,7 @@ pub struct ViewSettings {
     pub types: BTreeMap<String, bool>,
     pub background: BackgroundSettings,
     pub minification: Minification,
+    pub object_hover: bool,
     pub sync_overlay: bool,
     pub show_player_names: bool,
 }
@@ -190,6 +191,7 @@ impl Default for ViewSettings {
             types: BTreeMap::new(),
             background: BackgroundSettings::default(),
             minification: Minification::Smooth,
+            object_hover: false,
             sync_overlay: false,
             show_player_names: true,
         }

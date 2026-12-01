@@ -33,6 +33,7 @@
     "color": null
   },
   "minification": "smooth",
+  "objectHover": false,
   "syncOverlay": false,
   "showPlayerNames": true
 }

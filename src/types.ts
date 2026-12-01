@@ -174,7 +174,17 @@ export interface PickObjectView {
   y: number
 }
 
+export interface SyncPick {
+  cx: number
+  cy: number
+  seconds_ago?: number | null
+  source?: 'assistant' | 'together' | null
+  in_region: boolean
+  log_installed: boolean
+}
+
 export interface PickResult {
+  sync?: SyncPick | null
   block: PickBlock | null
   objects: PickObjectView[]
 }

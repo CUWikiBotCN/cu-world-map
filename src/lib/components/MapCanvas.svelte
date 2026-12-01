@@ -4,6 +4,7 @@ import type { ExportSummary, PickResult, ViewerStats } from '../../types'
 import { createViewer, type MapViewer } from '../export'
 import { formatBytes, formatCount } from '../format'
 import type { ViewSettings } from '../generated/ViewSettings'
+import { objectGroupLabel, objectTypeLabel } from '../object-labels'
 import type { SceneParts } from '../scene-wire'
 import {
   bindViewSettingsApplier,
@@ -14,6 +15,7 @@ import {
 import { zh } from '../strings/zh'
 import DisplayPanel from './DisplayPanel.svelte'
 import Inspector from './Inspector.svelte'
+import SyncCellDetails from './SyncCellDetails.svelte'
 import ZoomControls from './ZoomControls.svelte'
 
 let {
@@ -48,6 +50,11 @@ let frame = 0
 let dirty = true
 let stats = $state<ViewerStats | null>(null)
 let viewerError = $state('')
+let objectQuery = $state('')
+
+function showSearchMatches(keys: string[]) {
+  if (viewer?.setSearchTypes(keys)) dirty = true
+}
 let panel = $state<'display' | 'inspector' | null>(null)
 let selection = $state<PickResult | null>(null)
 let dragging = $state(false)
@@ -56,6 +63,15 @@ let pointerId: number | null = null
 let lastPointer: [number, number] = [0, 0]
 let pointerStart: [number, number] = [0, 0]
 let pointerMoved = false
+let pendingHover: { x: number; y: number; due: number } | null = null
+let hover = $state<{
+  x: number
+  y: number
+  leftward: boolean
+  upward: boolean
+  object?: PickResult['objects'][number]
+  sync?: PickResult['sync']
+} | null>(null)
 let lastStatsAt = 0
 let firstFrameStart: number | null = null
 let startedVersion = -1
@@ -85,7 +101,9 @@ onDestroy(stopViewer)
 
 export function replaceScene(parts: SceneParts) {
   if (!viewer) throw new Error(zh.errors.canvasNotMounted)
+  clearHover()
   viewer.replaceSceneFromParts(parts.header, parts.buffers)
+  objectQuery = ''
   selection = null
   viewerError = ''
   lastStatsAt = Number.NEGATIVE_INFINITY
@@ -137,6 +155,7 @@ async function start(parts: SceneParts, isCancelled: () => boolean) {
 }
 
 function stopViewer() {
+  clearHover()
   running = false
   if (frame) cancelAnimationFrame(frame)
   frame = 0
@@ -152,6 +171,7 @@ function stopViewer() {
     viewer = null
   }
   ready = false
+  objectQuery = ''
   stats = null
   selection = null
   pointerId = null
@@ -166,6 +186,7 @@ function onResize() {
   const width = Math.max(1, Math.round(rect.width * dpr))
   const height = Math.max(1, Math.round(rect.height * dpr))
   if (width === canvas.width && height === canvas.height) return
+  clearHover()
   canvas.width = width
   canvas.height = height
   viewer.resize(width, height)
@@ -174,6 +195,9 @@ function onResize() {
 
 function loop(time: number) {
   if (!running) return
+  if (pendingHover && time >= pendingHover.due) {
+    showHover(pendingHover.x, pendingHover.y)
+  }
   if (dirty && viewer) {
     dirty = false
     try {
@@ -199,6 +223,7 @@ function loop(time: number) {
 function mapInput(node: HTMLCanvasElement) {
   const wheel = (event: WheelEvent) => {
     if (!viewer) return
+    clearHover()
     event.preventDefault()
     const rect = node.getBoundingClientRect()
     const scale = node.width / Math.max(rect.width, 1)
@@ -215,7 +240,8 @@ function mapInput(node: HTMLCanvasElement) {
 }
 
 function onPointerDown(event: PointerEvent) {
-  if (!viewer || !canvas || event.button !== 0) return
+  clearHover()
+  if (!viewer || !canvas || event.button !== 0 || pointerId !== null) return
   event.preventDefault()
   pointerId = event.pointerId
   lastPointer = [event.clientX, event.clientY]
@@ -225,14 +251,28 @@ function onPointerDown(event: PointerEvent) {
   canvas.setPointerCapture(event.pointerId)
 }
 
+function beyondTapThreshold(event: PointerEvent) {
+  return (
+    Math.abs(event.clientX - pointerStart[0]) > 4 || Math.abs(event.clientY - pointerStart[1]) > 4
+  )
+}
+
 function onPointerMove(event: PointerEvent) {
-  if (!viewer || !canvas || pointerId !== event.pointerId) return
-  if (
-    Math.abs(event.clientX - pointerStart[0]) > 4 ||
-    Math.abs(event.clientY - pointerStart[1]) > 4
-  ) {
-    pointerMoved = true
+  if (!viewer || !canvas) return
+  if (pointerId === null) {
+    clearHover()
+    if (
+      event.pointerType !== 'touch' &&
+      event.buttons === 0 &&
+      (viewSettings.objectHover ||
+        (viewSettings.syncOverlay && summary.multiplayer?.role === 'client'))
+    ) {
+      pendingHover = { x: event.clientX, y: event.clientY, due: performance.now() + 120 }
+    }
+    return
   }
+  if (pointerId !== event.pointerId) return
+  if (beyondTapThreshold(event)) pointerMoved = true
   const rect = canvas.getBoundingClientRect()
   const scale = canvas.width / Math.max(rect.width, 1)
   const dx = (event.clientX - lastPointer[0]) * scale
@@ -244,24 +284,57 @@ function onPointerMove(event: PointerEvent) {
 
 function onPointerUp(event: PointerEvent) {
   if (pointerId !== event.pointerId) return
-  const clicked = !pointerMoved
+  const clicked = !pointerMoved && !beyondTapThreshold(event)
   pointerId = null
   dragging = false
   if (canvas?.hasPointerCapture(event.pointerId)) {
     canvas.releasePointerCapture(event.pointerId)
   }
-  if (clicked) pickAt(event)
+  if (clicked && event.type === 'pointerup') pickAt(event)
+}
+
+function clearHover() {
+  pendingHover = null
+  hover = null
+}
+
+function showHover(clientX: number, clientY: number) {
+  pendingHover = null
+  if (!canvas || !viewer) return
+  const rect = canvas.getBoundingClientRect()
+  const x = clientX - rect.left
+  const y = clientY - rect.top
+  if (x < 0 || y < 0 || x >= rect.width || y >= rect.height) return
+  try {
+    const picked = pickCanvasPoint(x, y, rect, 'hover')
+    const object = viewSettings.objectHover ? picked.objects[0] : undefined
+    const sync = viewSettings.syncOverlay ? picked.sync : undefined
+    if (object || sync) {
+      hover = { x, y, leftward: x > rect.width / 2, upward: y > rect.height / 2, object, sync }
+    }
+  } catch (cause) {
+    viewerError = errorText(cause)
+  }
+}
+
+function pickCanvasPoint(
+  x: number,
+  y: number,
+  rect: DOMRect,
+  mode: 'pick' | 'hover' = 'pick',
+): PickResult {
+  if (!viewer || !canvas) throw new Error(zh.errors.canvasNotMounted)
+  return viewer[mode](
+    (x * canvas.width) / rect.width,
+    (y * canvas.height) / rect.height,
+  ) as PickResult
 }
 
 function pickAt(event: PointerEvent) {
   if (!viewer || !canvas) return
   const rect = canvas.getBoundingClientRect()
-  const scale = canvas.width / Math.max(rect.width, 1)
   try {
-    selection = viewer.pick(
-      (event.clientX - rect.left) * scale,
-      (event.clientY - rect.top) * scale,
-    ) as PickResult
+    selection = pickCanvasPoint(event.clientX - rect.left, event.clientY - rect.top, rect)
     panel = 'inspector'
   } catch (cause) {
     viewerError = errorText(cause)
@@ -269,6 +342,7 @@ function pickAt(event: PointerEvent) {
 }
 
 function onDoubleClick(event: MouseEvent) {
+  clearHover()
   if (!viewer || !canvas) return
   const rect = canvas.getBoundingClientRect()
   const scale = canvas.width / Math.max(rect.width, 1)
@@ -277,11 +351,13 @@ function onDoubleClick(event: MouseEvent) {
 }
 
 function fit() {
+  clearHover()
   viewer?.fit()
   dirty = true
 }
 
 function focusCamera() {
+  clearHover()
   viewer?.focusCamera()
   dirty = true
 }
@@ -289,6 +365,7 @@ function focusCamera() {
 // wasm-bindgen cannot read Svelte 5 $state proxies (Reflect/serde drop fields);
 // always pass a plain snapshot across the boundary.
 function applyViewSettings(settings: ViewSettings = $state.snapshot(viewSettings) as ViewSettings) {
+  clearHover()
   if (!viewer) return
   viewer.apply(settings)
   dirty = true
@@ -362,9 +439,29 @@ function layerKind(s: ExportSummary): string {
       onpointerdown={onPointerDown}
       onpointermove={onPointerMove}
       onpointerup={onPointerUp}
+      onpointerleave={clearHover}
+      onlostpointercapture={onPointerUp}
       onpointercancel={onPointerUp}
       ondblclick={onDoubleClick}
     ></canvas>
+    {#if hover}
+      <div
+        class="map-tooltip"
+        role="tooltip"
+        class:leftward={hover.leftward}
+        class:upward={hover.upward}
+        style:left={`${hover.x}px`}
+        style:top={`${hover.y}px`}
+      >
+        {#if hover.object}
+          <strong>{objectTypeLabel(hover.object.type_key.slice(hover.object.group.length + 1))}</strong>
+          <span>{objectGroupLabel(hover.object.group)} · {zh.map.hover.rawName} {hover.object.base_name}</span>
+        {/if}
+        {#if hover.sync}
+          <SyncCellDetails cell={hover.sync} />
+        {/if}
+      </div>
+    {/if}
     <div class="map-topbar">
       <div class="map-heading">
         <span class="eyebrow">{zh.map.layerPrefix} {summary.layer.index} {zh.map.layerSuffix} · {layerKind(summary)}</span>
@@ -440,6 +537,8 @@ function layerKind(s: ExportSummary): string {
     {#if panel === 'display' && stats}
       <DisplayPanel
         {stats}
+        bind:query={objectQuery}
+        onSearch={showSearchMatches}
         client={summary.multiplayer?.role === 'client'}
         onClose={() => (panel = null)}
       />
@@ -483,6 +582,29 @@ function layerKind(s: ExportSummary): string {
   .map-frame :global(canvas.dragging) {
     cursor: grabbing;
   }
+
+  .map-tooltip {
+    --tooltip-x: 12px;
+    --tooltip-y: 12px;
+    position: absolute;
+    z-index: 2;
+    display: grid;
+    gap: 0.2rem;
+    width: max-content;
+    max-width: min(44%, 22rem);
+    padding: 0.45rem 0.65rem;
+    transform: translate(var(--tooltip-x), var(--tooltip-y));
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: rgb(7 11 14 / 94%);
+    color: var(--text);
+    font-size: 0.8rem;
+    overflow-wrap: anywhere;
+    pointer-events: none;
+  }
+
+  .map-tooltip.leftward { --tooltip-x: calc(-100% - 12px); }
+  .map-tooltip.upward { --tooltip-y: calc(-100% - 12px); }
 
   .map-topbar {
     position: absolute;

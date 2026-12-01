@@ -11,6 +11,7 @@ use wgpu::util::DeviceExt;
 
 use crate::ViewCamera;
 use crate::scene::{Instance, Lighting, PointLight, Scene, WallHole};
+use crate::visibility::bit_set;
 
 const CULL_MARGIN: f32 = 4.0;
 const LIGHT_PPU: f32 = 2.0;
@@ -30,6 +31,7 @@ pub enum MapLayer {
     LiquidAbove,
     AboveObjects,
     VolumeLights,
+    SyncTrust,
     HostSyncedOverlay,
 }
 
@@ -65,6 +67,7 @@ const DEFAULT_LAYERS: &[MapLayer] = &[
     MapLayer::LiquidAbove,
     MapLayer::AboveObjects,
     MapLayer::VolumeLights,
+    MapLayer::SyncTrust,
     MapLayer::HostSyncedOverlay,
 ];
 
@@ -163,6 +166,9 @@ pub struct Renderer {
     visibility_buffer: wgpu::Buffer,
     visibility_bind_group: wgpu::BindGroup,
     type_meta: Vec<crate::scene::TypeMeta>,
+    search: crate::search::SearchOverlay,
+    visible_types: Vec<u32>,
+    visible_objects: Vec<u32>,
     object_visibility_buffer: wgpu::Buffer,
     object_visibility_bind_group: wgpu::BindGroup,
     object_meta: Vec<crate::scene::ObjectMeta>,
@@ -182,6 +188,8 @@ pub struct Renderer {
     above: Option<wgpu::Buffer>,
     above_count: u32,
     host_synced: Option<wgpu::Buffer>,
+    sync_trust: Option<crate::sync_trust::SyncTrustLayer>,
+    show_sync_trust: bool,
     host_synced_count: u32,
     host_synced_pipeline: wgpu::RenderPipeline,
     host_synced_bind_group: wgpu::BindGroup,
@@ -1894,6 +1902,15 @@ impl Renderer {
             bind_group,
             blit_layout,
             light_map_layout,
+            sync_trust: scene.pick.sync.as_ref().and_then(|grid| {
+                crate::sync_trust::SyncTrustLayer::new(
+                    device,
+                    grid,
+                    scene,
+                    &uniform_buffer,
+                    SCENE_FORMAT,
+                )
+            }),
             uniforms: uniform_buffer,
             light_uniform: light_uniform_buffer,
             volume_uniform: volume_uniform_buffer,
@@ -1906,6 +1923,9 @@ impl Renderer {
             visibility_buffer,
             visibility_bind_group,
             type_meta: scene.types.clone(),
+            search: crate::search::SearchOverlay::new(device, scene, target_format),
+            visible_types: Vec::new(),
+            visible_objects: Vec::new(),
             object_visibility_buffer,
             object_visibility_bind_group,
             object_meta: scene.objects.clone(),
@@ -1925,6 +1945,7 @@ impl Renderer {
             above,
             above_count: scene.above.len() as u32,
             host_synced,
+            show_sync_trust: false,
             host_synced_count: scene.host_synced.len() as u32 * 8,
             host_synced_pipeline,
             host_synced_bind_group,
@@ -1961,6 +1982,7 @@ impl Renderer {
 
     pub fn set_lighting(&mut self, enabled: bool) {
         self.lighting_enabled = enabled && self.lighting_available;
+        self.search.dirty = true;
     }
 
     pub fn lighting_available(&self) -> bool {
@@ -2001,6 +2023,7 @@ impl Renderer {
         self.liquid_shading = settings.liquids.shading;
         self.wallhole_mode = settings.wallhole;
         self.wwmr_mode = settings.wwmr;
+        self.show_sync_trust = settings.sync_overlay;
         self.show_host_synced_overlay = settings.host_synced_overlay;
         self.post_enabled = settings.post.enabled;
         self.post_grading = settings.post.color_grading;
@@ -2065,6 +2088,8 @@ impl Renderer {
             .collect();
         self.light_count = point_data.len() as u32;
         self.volume_count = volume_data.len() as u32;
+        self.visible_types = words;
+        self.visible_objects = object_words;
         if let Some(buffer) = &self.light_instances
             && !point_data.is_empty()
         {
@@ -2077,6 +2102,10 @@ impl Renderer {
             self.queue
                 .write_buffer(buffer, 0, bytemuck::cast_slice(&volume_data));
         }
+    }
+
+    pub fn set_search_types(&mut self, keys: &[String]) -> bool {
+        self.search.set_types(keys, &self.type_meta)
     }
 
     pub fn pick(
@@ -2092,11 +2121,30 @@ impl Renderer {
             self.observer_default_hidden,
             self.client_export,
         );
+        self.pick_index.pick_layers(
+            world_x,
+            world_y,
+            Some((&visible_types, &visible_objects)),
+            settings.sync_overlay,
+        )
+    }
+
+    /// Pick against the visibility masks already uploaded for the displayed scene.
+    pub fn pick_displayed(
+        &self,
+        world: [f32; 2],
+        include_objects: bool,
+    ) -> crate::pick::PickResult {
+        let visibility = include_objects.then_some((
+            self.visible_types.as_slice(),
+            self.visible_objects.as_slice(),
+        ));
         self.pick_index
-            .pick(world_x, world_y, &visible_types, &visible_objects)
+            .pick_layers(world[0], world[1], visibility, self.show_sync_trust)
     }
 
     pub fn set_layers(&mut self, world: bool, player: bool, scene: bool) {
+        self.search.dirty = true;
         self.category_mask = u32::from(world) | (u32::from(player) << 1) | (u32::from(scene) << 2);
     }
 
@@ -2190,6 +2238,13 @@ impl Renderer {
                     self.draw_volume_lights(pass);
                 }
             }
+            MapLayer::SyncTrust => {
+                if self.show_sync_trust
+                    && let Some(layer) = &self.sync_trust
+                {
+                    layer.draw(pass);
+                }
+            }
             MapLayer::HostSyncedOverlay => {
                 if self.show_host_synced_overlay
                     && self.host_synced_count > 0
@@ -2216,6 +2271,14 @@ impl Renderer {
             return;
         }
         self.ensure_bloom(width, height);
+        self.search.update(
+            &self.device,
+            &self.visible_types,
+            &self.visible_objects,
+            self.category_mask,
+            self.show_backgrounds,
+            self.lighting_enabled && (self.light_count > 0 || self.volume_count > 0),
+        );
         self.ensure_scene_target(width, height);
 
         let lighting = self.lighting_available && self.lighting_enabled;
@@ -2410,6 +2473,7 @@ impl Renderer {
         post_pass.set_pipeline(&self.post_pipeline);
         post_pass.set_bind_group(0, &post_bind_group, &[]);
         post_pass.draw(0..3, 0..1);
+        self.search.draw(&mut post_pass, &self.queue, camera);
     }
 
     fn ensure_bloom(&mut self, width: u32, height: u32) {
@@ -3240,12 +3304,6 @@ fn upload_wallhole_instances<T: Pod>(
     }
     buffer.unmap();
     buffer
-}
-
-fn bit_set(words: &[u32], id: u32) -> bool {
-    words
-        .get((id >> 5) as usize)
-        .is_some_and(|word| word & (1 << (id & 31)) != 0)
 }
 
 fn upload_light_instances(

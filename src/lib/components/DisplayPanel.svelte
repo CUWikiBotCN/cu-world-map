@@ -3,6 +3,7 @@ import type { ViewerStats } from '../../types'
 import type { ViewSettings } from '../generated/ViewSettings'
 import type { WallholeMode } from '../generated/WallholeMode'
 import type { WwmrMode } from '../generated/WwmrMode'
+import { objectGroups, setGroupResults } from '../object-search'
 import {
   applyPreset,
   PRESET_LABELS,
@@ -15,8 +16,19 @@ import {
 } from '../stores/view-settings.svelte'
 import { zh } from '../strings/zh'
 
-let { stats, onClose, client }: { stats: ViewerStats; onClose: () => void; client: boolean } =
-  $props()
+let {
+  stats,
+  onClose,
+  client,
+  query = $bindable(''),
+  onSearch,
+}: {
+  stats: ViewerStats
+  onClose: () => void
+  client: boolean
+  query?: string
+  onSearch: (keys: string[]) => void
+} = $props()
 
 const presetOptions = Object.entries(PRESET_LABELS)
 
@@ -28,27 +40,14 @@ function selectPreset(key: PresetKey | 'custom' | undefined) {
   if (key && key !== 'custom') applyPreset(key)
 }
 
-const GROUPS = Object.entries(zh.display.groups)
+const filteredGroups = $derived(
+  objectGroups(stats.scene.type_counts, stats.scene.group_counts, query),
+)
 
-let query = $state('')
-
-function groupTypes(id: string) {
-  return Object.entries(stats.scene.type_counts)
-    .filter(([key]) => key.startsWith(`${id}/`))
-    .map(([key, count]) => ({ key, name: key.slice(id.length + 1), count }))
-    .sort((a, b) => b.count - a.count)
-}
-
-let filteredGroups = $derived.by(() => {
-  const needle = query.trim().toLowerCase()
-  return GROUPS.map(([id, label]) => {
-    const types = groupTypes(id)
-    const match =
-      needle.length === 0 ||
-      label.toLowerCase().includes(needle) ||
-      types.some((type) => type.name.toLowerCase().includes(needle))
-    return { id, label, types, count: stats.scene.group_counts[id] ?? 0, match }
-  }).filter((group) => group.match)
+$effect(() => {
+  onSearch(
+    query.trim() ? filteredGroups.flatMap((group) => group.types.map((type) => type.key)) : [],
+  )
 })
 
 let specialRows = $derived.by(() => {
@@ -86,12 +85,6 @@ function groupOn(id: string): boolean {
   return viewSettings.groups[id] ?? true
 }
 
-function groupPartial(id: string): boolean {
-  const types = groupTypes(id)
-  if (types.length === 0) return false
-  return types.some((type) => !(viewSettings.types[type.key] ?? true))
-}
-
 function typeOn(key: string): boolean {
   return viewSettings.types[key] ?? true
 }
@@ -125,8 +118,7 @@ function toggleSpecial(id: string, on: boolean) {
 function setAll(on: boolean) {
   updateViewSettings((settings) => {
     for (const group of filteredGroups) {
-      settings.groups[group.id] = on
-      for (const type of group.types) settings.types[type.key] = on
+      setGroupResults(settings, group, on)
     }
     for (const row of specialRows) {
       if (row.id === 'terrain') settings.terrain = on
@@ -193,6 +185,18 @@ function parseColor(value: string): [number, number, number] {
     {/each}
   </div>
 
+  <label class="row">
+    <input
+      type="checkbox"
+      checked={viewSettings.objectHover}
+      onchange={(event) =>
+        updateViewSettings((settings) => {
+          settings.objectHover = event.currentTarget.checked
+        })}
+    />
+    <span>{zh.display.objectHover}</span>
+  </label>
+
   {#if client}
     <div class="source">
       <div class="group-title">{zh.display.source.title}</div>
@@ -239,12 +243,12 @@ function parseColor(value: string): [number, number, number] {
 
   <div class="groups">
     {#each filteredGroups as group (group.id)}
-      <details>
+      <details open={Boolean(query.trim())}>
         <summary>
           <input
             type="checkbox"
             checked={groupOn(group.id)}
-            use:indeterminate={groupPartial(group.id)}
+            use:indeterminate={groupOn(group.id) && group.allTypes.some(type => !typeOn(type.key))}
             aria-label={`${zh.display.showGroupPrefix}${group.label}`}
             onclick={(event) => event.stopPropagation()}
             onchange={(event) => toggleGroup(group.id, event.currentTarget.checked)}
@@ -261,7 +265,7 @@ function parseColor(value: string): [number, number, number] {
                   checked={typeOn(type.key)}
                   onchange={(event) => toggleType(type.key, event.currentTarget.checked)}
                 />
-                <span title={type.key}>{type.name}</span>
+                <span title={type.baseName}>{type.name}</span>
                 <small>{type.count.toLocaleString()}</small>
               </label>
             </li>
@@ -795,9 +799,10 @@ function parseColor(value: string): [number, number, number] {
 
   @media (max-width: 760px) {
     .display-panel {
-      top: 3.4rem;
+      top: auto;
       right: 0.5rem;
       bottom: 3.4rem;
+      height: min(48%, 60vh);
       width: calc(100% - 1rem);
     }
   }

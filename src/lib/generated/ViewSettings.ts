@@ -18,4 +18,4 @@ groups: { [key in string]: boolean },
 /**
  * Normalized `base_name` -> visible. Missing keys are visible.
  */
-types: { [key in string]: boolean }, background: BackgroundSettings, minification: Minification, syncOverlay: boolean, showPlayerNames: boolean, };
+types: { [key in string]: boolean }, background: BackgroundSettings, minification: Minification, objectHover: boolean, syncOverlay: boolean, showPlayerNames: boolean, };

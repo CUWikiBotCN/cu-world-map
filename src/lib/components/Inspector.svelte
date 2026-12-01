@@ -1,8 +1,10 @@
 <script lang="ts">
 import type { ExportSummary, PickResult, ViewerStats } from '../../types'
 import { formatBytes, formatCount, formatTimestamp } from '../format'
+import { knownObjectLabel, objectGroupLabel, objectTypeLabel } from '../object-labels'
 import { updateViewSettings, viewSettings } from '../stores/view-settings.svelte'
 import { zh } from '../strings/zh'
+import SyncCellDetails from './SyncCellDetails.svelte'
 
 let {
   summary,
@@ -16,6 +18,12 @@ let {
   onClose: () => void
 } = $props()
 
+let unnamedTypes = $derived(
+  Object.entries(stats?.scene.type_counts ?? {}).filter(
+    ([key]) => !knownObjectLabel(key.slice(key.indexOf('/') + 1)),
+  ),
+)
+
 type Tab = 'layer' | 'selection' | 'data' | 'online'
 const TABS: { id: Tab; label: string }[] = [
   { id: 'layer', label: zh.inspector.tabs.layer },
@@ -25,6 +33,12 @@ const TABS: { id: Tab; label: string }[] = [
 ]
 
 const { online } = zh.inspector
+const syncBands = [
+  [online.syncRecent, '#59d787'],
+  [online.syncMinute, '#f9d750'],
+  [online.syncEarlier, '#81a2bd'],
+  [online.syncUnchecked, '#aaa'],
+] as const
 let selectedTab = $state<Tab>('layer')
 const multiplayer = $derived(summary.multiplayer)
 const sync = $derived(summary.sync)
@@ -170,13 +184,18 @@ function syncStatus(state: string): string {
         {:else}
           <p class="hint">{zh.inspector.noBlock}</p>
         {/if}
+        {#if viewSettings.syncOverlay && selection.sync}
+          <div class="card">
+            <SyncCellDetails cell={selection.sync} />
+          </div>
+        {/if}
         {#if selection.objects.length}
           <h3>{zh.inspector.objects} {selection.objects.length}</h3>
           {#each selection.objects as object (object.id)}
             <div class="card">
-              <span class="eyebrow">{object.group} · {object.type_key}</span>
-              <strong>{object.name || object.base_name}</strong>
-              <span class="mono">id {object.id} · {object.x.toFixed(1)}, {object.y.toFixed(1)}</span>
+              <span class="eyebrow">{objectGroupLabel(object.group)} · {object.base_name}</span>
+              <strong>{objectTypeLabel(object.type_key.slice(object.group.length + 1))}</strong>
+              <span class="mono">{object.name} · id {object.id} · {object.x.toFixed(1)}, {object.y.toFixed(1)}</span>
             </div>
           {/each}
         {/if}
@@ -209,6 +228,17 @@ function syncStatus(state: string): string {
         <div><span>{zh.inspector.tilemap}</span><strong>{formatCount(summary.counts.tilemaps)}</strong></div>
         <div><span>{zh.summary.fields.chunks}</span><strong>{summary.counts.chunks}</strong></div>
       </div>
+
+      {#if unnamedTypes.length}
+        <details>
+          <summary>{zh.display.unnamedTypes} · {formatCount(unnamedTypes.length)}</summary>
+          <ul class="flags">
+            {#each unnamedTypes as [key, count] (key)}
+              <li><span>{key.slice(key.indexOf('/') + 1)}</span><span>{formatCount(count)}</span></li>
+            {/each}
+          </ul>
+        </details>
+      {/if}
 
       <h3>{zh.summary.renderData}</h3>
       <ul class="flags">
@@ -307,7 +337,7 @@ function syncStatus(state: string): string {
         <p class="hint">{online.modFilePresent}</p>
       {/if}
 
-      {#if sync}
+      {#if sync && multiplayer?.role === 'client'}
         <h3>{online.sync}</h3>
         <dl>
           <dt>{online.role}</dt>
@@ -317,10 +347,32 @@ function syncStatus(state: string): string {
           <dt>{online.grid}</dt>
           <dd>{sync.grid[0]} × {sync.grid[1]}</dd>
           <dt>{online.log}</dt>
-          <dd>{syncStatus(sync.log)}</dd>
+          <dd>{sync.log ? syncStatus(sync.log) : unknown}</dd>
           <dt>{online.regionNow}</dt>
           <dd>({sync.region_now.x}, {sync.region_now.y}) · {sync.region_now.w} × {sync.region_now.h}</dd>
         </dl>
+        <label class="sync-toggle">
+          <input
+            type="checkbox"
+            checked={viewSettings.syncOverlay}
+            onchange={(event) => updateViewSettings((settings) => {
+              settings.syncOverlay = event.currentTarget.checked
+            })}
+          />
+          {online.syncOverlay}
+        </label>
+        {#if viewSettings.syncOverlay}
+          <div class="sync-legend">
+            {#if sync.log === 'installed'}
+              {#each syncBands as [label, color] (label)}
+                <span><i style:--swatch={color}></i>{label}</span>
+              {/each}
+            {:else}
+              <span>{online.syncUnavailable}</span>
+            {/if}
+            <span><i class="region-swatch"></i>{online.regionNow}</span>
+          </div>
+        {/if}
         {#if sync.map_sync}
           {@const helper = sync.map_sync}
           <h3>{online.mapSync}</h3>
@@ -345,6 +397,25 @@ function syncStatus(state: string): string {
 </aside>
 
 <style>
+  .sync-toggle, .sync-legend, .sync-legend span {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+  .sync-legend {
+    flex-wrap: wrap;
+    gap: 0.3rem 0.8rem;
+    margin-block: 0.5rem;
+    font-size: 0.8rem;
+  }
+  .sync-legend i {
+    width: 1rem;
+    height: 0.65rem;
+    background: var(--swatch);
+  }
+  .sync-legend .region-swatch {
+    border: 2px dashed #59d7b1;
+  }
   .inspector {
     position: absolute;
     top: 4.1rem;
@@ -581,9 +652,10 @@ function syncStatus(state: string): string {
 
   @media (max-width: 760px) {
     .inspector {
-      top: 3.4rem;
+      top: auto;
       right: 0.5rem;
       bottom: 3.4rem;
+      height: min(48%, 60vh);
       width: calc(100% - 1rem);
     }
   }

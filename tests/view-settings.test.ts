@@ -262,6 +262,7 @@ describe('view settings store', () => {
     const nonVisual = {
       objectSource: 'local',
       hostSyncedOverlay: true,
+      objectHover: true,
       syncOverlay: true,
       showPlayerNames: false,
     }
@@ -336,6 +337,7 @@ describe('view settings store', () => {
     const { presetState, viewSettings } = await reloadStore()
     expect(presetState).toEqual({ activePreset, custom })
     expect(viewSettings.terrain).toBe(false)
+    expect(viewSettings.objectHover).toBe(false)
   })
 
   it('keeps the game preset for legacy defaults with non-preset preferences', async () => {
@@ -343,6 +345,7 @@ describe('view settings store', () => {
       ...SHARED_DEFAULTS,
       objectSource: 'local',
       hostSyncedOverlay: true,
+      objectHover: true,
       syncOverlay: true,
       showPlayerNames: false,
     }

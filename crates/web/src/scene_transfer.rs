@@ -16,6 +16,7 @@ use cu_world_map_render::scene::{
     ChunkInstances, Lighting, LiquidTexture, LiquidTextures, ObjectMeta, PostSettings, Scene,
     SceneStats, TypeMeta, WallHoles, WwmrLight,
 };
+use cu_world_map_render::sync_trust::{SyncGrid, SyncLayout};
 use js_sys::{Array, Uint8Array};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue};
@@ -38,6 +39,7 @@ struct Header<'a> {
     background: [f32; 4],
     types: Cow<'a, [TypeMeta]>,
     objects: BufferId,
+    search_roots: BufferId,
     client_export: bool,
     observer_default_hidden: bool,
     pick: PickHeader<'a>,
@@ -75,6 +77,7 @@ pub(crate) fn pack(scene: &Scene, viewer: ViewerMetadata) -> Result<Array, JsVal
         background,
         types,
         objects,
+        search_roots,
         client_export,
         observer_default_hidden,
         pick,
@@ -109,6 +112,7 @@ pub(crate) fn pack(scene: &Scene, viewer: ViewerMetadata) -> Result<Array, JsVal
         background: *background,
         types: Cow::Borrowed(types),
         objects: buffers.write_rows(objects.iter().map(ObjectRow::from))?,
+        search_roots: buffers.write(search_roots),
         client_export: *client_export,
         observer_default_hidden: *observer_default_hidden,
         pick: PickHeader::pack(pick, &buffers)?,
@@ -169,6 +173,7 @@ pub(crate) fn unpack(header: JsValue, buffers: Array) -> Result<(Scene, ViewerMe
         half_height: header.half_height,
         background: header.background,
         types: header.types.into_owned(),
+        search_roots: buffers.read(header.search_roots)?,
         objects: buffers
             .rows::<ObjectRow>(header.objects)?
             .map(ObjectMeta::from)
@@ -355,6 +360,7 @@ struct PickHeader<'a> {
     half_width: f32,
     half_height: f32,
     chunk_size: u32,
+    sync: Option<(SyncLayout, BufferId)>,
     blocks: BufferId,
     fluid: BufferId,
     block_names: Cow<'a, [String]>,
@@ -379,6 +385,7 @@ impl<'a> PickHeader<'a> {
             liquid_names,
             objects,
             buckets,
+            sync,
         } = pick;
         let mut strings = StringTable::default();
         let objects = buffers.write_rows(
@@ -398,6 +405,9 @@ impl<'a> PickHeader<'a> {
             half_width: *half_width,
             half_height: *half_height,
             chunk_size: *chunk_size,
+            sync: sync
+                .as_ref()
+                .map(|grid| (grid.layout, buffers.write(&grid.cells))),
             blocks: buffers.write(blocks),
             fluid: buffers.write(fluid),
             block_names: Cow::Borrowed(block_names),
@@ -426,6 +436,13 @@ impl<'a> PickHeader<'a> {
             half_width: self.half_width,
             half_height: self.half_height,
             chunk_size: self.chunk_size,
+            sync: match self.sync {
+                Some((layout, id)) => Some(SyncGrid {
+                    layout,
+                    cells: buffers.read(id)?,
+                }),
+                None => None,
+            },
             blocks: buffers.read(self.blocks)?,
             fluid: buffers.read(self.fluid)?,
             block_names: self.block_names.into_owned(),

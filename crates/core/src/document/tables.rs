@@ -389,7 +389,7 @@ pub struct SyncFile {
 
 #[derive(Debug, Deserialize)]
 pub struct SyncTiles {
-    pub log: String,
+    pub log: Option<String>,
     pub region_now: SyncRegion,
     pub checked_seconds_ago: Option<Vec<Vec<Option<f64>>>>,
     pub map_sync: Option<MapSync>,

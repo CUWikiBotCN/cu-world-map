@@ -1,5 +1,6 @@
 import type { ExportSummary } from '../types'
 import init, { createViewerFromSceneParts, type MapViewer } from '../wasm/cu_world_map_web.js'
+import { loadObjectLabels } from './object-labels'
 import type { SceneParts, SceneRequest, SceneResponse, WorkerPhase } from './scene-wire'
 
 export type { MapViewer } from '../wasm/cu_world_map_web.js'
@@ -43,23 +44,23 @@ export async function loadExport(
   { buildScene = true, settle = true, signal, onSummary }: LoadOptions = {},
 ): Promise<LoadedExport> {
   signal?.throwIfAborted()
-  let groupWarning: string | undefined
-  let configText: string | null = null
-  try {
-    configText = await loadGroupConfig()
-  } catch (cause) {
-    groupWarning = `分类配置加载失败，使用内置规则：${cause instanceof Error ? cause.message : String(cause)}`
-    console.warn(groupWarning)
+  const [groups, labels] = await Promise.allSettled([loadGroupConfig(), loadObjectLabels()])
+  const warnings: string[] = []
+  if (groups.status === 'rejected') {
+    warnings.push(`分类配置加载失败，使用内置规则：${String(groups.reason)}`)
   }
-
+  if (labels.status === 'rejected') {
+    warnings.push(`类型说明名加载失败，显示原名：${String(labels.reason)}`)
+  }
+  const configText = groups.status === 'fulfilled' ? groups.value : null
   signal?.throwIfAborted()
   const zip = new Uint8Array(bytes).buffer
-  return loadInWorker({ zip, configText, buildScene, settle }, groupWarning, onSummary, signal)
+  return loadInWorker({ zip, configText, buildScene, settle }, warnings, onSummary, signal)
 }
 
 async function loadInWorker(
   request: SceneRequest,
-  groupWarning: string | undefined,
+  warnings: string[],
   onSummary: LoadOptions['onSummary'],
   signal: AbortSignal | undefined,
 ): Promise<LoadedExport> {
@@ -83,7 +84,7 @@ async function loadInWorker(
             measureWorker('openZip', data.openZip, offset)
             measureWorker('summary', data.summarize, offset)
             summary = data.summary
-            if (groupWarning) summary.warnings = [...(summary.warnings ?? []), groupWarning]
+            if (warnings.length) summary.warnings = [...(summary.warnings ?? []), ...warnings]
             onSummary?.(summary)
             if (!request.buildScene) resolve({ summary, scene: null })
             return

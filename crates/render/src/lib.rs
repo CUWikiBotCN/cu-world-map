@@ -11,6 +11,8 @@ pub mod headless;
 pub mod pick;
 pub mod renderer;
 pub mod scene;
+mod search;
+pub mod sync_trust;
 pub mod visibility;
 
 pub use camera::ViewCamera;
@@ -31,7 +33,9 @@ mod shader_tests {
             ("light.wgsl", include_str!("light.wgsl")),
             ("liquid.wgsl", include_str!("liquid.wgsl")),
             ("map.wgsl", include_str!("map.wgsl")),
+            ("sync_trust.wgsl", include_str!("sync_trust.wgsl")),
             ("post.wgsl", include_str!("post.wgsl")),
+            ("search.wgsl", include_str!("search.wgsl")),
             ("wallhole.wgsl", include_str!("wallhole.wgsl")),
             ("wwmr.wgsl", include_str!("wwmr.wgsl")),
         ] {

@@ -10,6 +10,12 @@ use cu_world_map_core::{InactiveObjects, ObserverMode, ViewSettings};
 
 use crate::scene::{ObjectMeta, TypeMeta};
 
+pub(crate) fn bit_set(words: &[u32], id: u32) -> bool {
+    words
+        .get((id >> 5) as usize)
+        .is_some_and(|word| word & (1 << (id & 31)) != 0)
+}
+
 pub fn type_bits(settings: &ViewSettings, types: &[TypeMeta]) -> Vec<u32> {
     let mut words = vec![0u32; types.len().div_ceil(32).max(1)];
     words[0] = 1;

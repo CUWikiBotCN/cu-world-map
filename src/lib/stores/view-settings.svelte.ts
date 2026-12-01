@@ -60,6 +60,7 @@ function defaultViewSettings(): ViewSettings {
     types: {},
     background: { followExport: true, color: null },
     minification: 'smooth',
+    objectHover: false,
     syncOverlay: false,
     showPlayerNames: true,
   }
@@ -201,6 +202,7 @@ function sanitizeViewSettings(value: unknown, base: ViewSettings): ViewSettings 
       color: pickColor(background.color),
     },
     minification: pickEnum(value.minification, MINIFICATION, base.minification),
+    objectHover: pickBool(value.objectHover, base.objectHover),
     syncOverlay: pickBool(value.syncOverlay, base.syncOverlay),
     showPlayerNames: pickBool(value.showPlayerNames, base.showPlayerNames),
   }
@@ -224,6 +226,7 @@ function matchesGamePreset(settings: ViewSettings, game: ViewSettings): boolean 
     switch (key) {
       case 'objectSource':
       case 'hostSyncedOverlay':
+      case 'objectHover':
       case 'syncOverlay':
       case 'showPlayerNames':
         return true
@@ -310,6 +313,7 @@ export function applyPreset(key: PresetKey) {
   const next = createPreset(key)
   next.objectSource = viewSettings.objectSource
   next.hostSyncedOverlay = viewSettings.hostSyncedOverlay
+  next.objectHover = viewSettings.objectHover
   next.syncOverlay = viewSettings.syncOverlay
   next.showPlayerNames = viewSettings.showPlayerNames
   Object.assign(viewSettings, next)

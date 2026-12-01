@@ -82,7 +82,7 @@ impl From<&SyncFile> for SyncSummary {
             role: sync.role.clone(),
             sync_chunk_tiles: sync.sync_chunk_tiles,
             grid: sync.grid,
-            log: sync.tiles.log.clone(),
+            log: sync.tiles.log.clone().unwrap_or_default(),
             region_now: sync.tiles.region_now,
             map_sync: sync.tiles.map_sync.as_ref().map(MapSyncSummary::from),
         }

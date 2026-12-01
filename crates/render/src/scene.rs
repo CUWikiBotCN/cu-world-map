@@ -105,6 +105,7 @@ pub struct Scene {
     pub half_height: f32,
     pub background: [f32; 4],
     pub types: Vec<TypeMeta>,
+    pub search_roots: Vec<SearchRoot>,
     pub objects: Vec<ObjectMeta>,
     pub client_export: bool,
     pub observer_default_hidden: bool,
@@ -213,6 +214,14 @@ pub struct TypeMeta {
     pub key: String,
     pub name: String,
     pub group: String,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct SearchRoot {
+    pub position: [f32; 2],
+    pub object_id: u32,
+    pub type_id: u32,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -395,8 +404,17 @@ fn build_scene_inner(
     } else {
         HashSet::new()
     };
-    let (group_counts, type_counts) = collect_group_stats(objects, groups, &active_objects);
     let (types, object_types) = build_type_table(objects, groups, &object_index);
+    let mut search_roots = Vec::new();
+    let (group_counts, type_counts) =
+        collect_group_stats(objects, groups, &active_objects, |root| {
+            let object_id = object_index[&root.id];
+            search_roots.push(SearchRoot {
+                position: [root.position[0], root.position[1]],
+                object_id,
+                type_id: object_types[&object_id],
+            });
+        });
     let object_meta =
         build_object_meta(objects, &object_index, &world_objects, &host_synced_objects);
     let observer_default_hidden = !immortal_snail(&world.run);
@@ -1257,6 +1275,13 @@ fn build_scene_inner(
             half_width: half_w,
             half_height: half_h,
             chunk_size,
+            sync: document
+                .sync
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .filter(|_| client_export)
+                .and_then(|sync| crate::sync_trust::SyncGrid::build(sync, width, height)),
             blocks: block_ids,
             fluid,
             block_names,
@@ -1392,6 +1417,7 @@ fn build_scene_inner(
         background,
         types,
         objects: object_meta,
+        search_roots,
         client_export,
         observer_default_hidden,
         pick,
@@ -1979,6 +2005,7 @@ fn collect_group_stats(
     objects: &[ObjectRecord],
     groups: &GroupRegistry,
     active: &HashMap<i64, bool>,
+    mut record_root: impl FnMut(&ObjectRecord),
 ) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
     const RENDERABLE: [&str; 4] = [
         "UnityEngine.SpriteRenderer",
@@ -2029,6 +2056,7 @@ fn collect_group_stats(
             continue;
         }
         *group_counts.entry(group.clone()).or_insert(0) += 1;
+        record_root(object);
         *type_counts
             .entry(format!(
                 "{group}/{}",

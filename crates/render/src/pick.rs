@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::visibility::bit_set;
 use serde::Serialize;
 
 #[derive(Clone, Debug, Default)]
@@ -33,6 +34,7 @@ pub struct PickIndex {
     pub block_names: Vec<String>,
     pub liquid_names: Vec<String>,
     pub objects: Vec<PickObject>,
+    pub sync: Option<crate::sync_trust::SyncGrid>,
     pub buckets: BTreeMap<(i32, i32), Vec<usize>>,
 }
 
@@ -58,6 +60,7 @@ pub struct PickObjectView {
 
 #[derive(Debug, Default, Serialize)]
 pub struct PickResult {
+    pub sync: Option<crate::sync_trust::SyncPick>,
     pub block: Option<PickBlock>,
     pub objects: Vec<PickObjectView>,
 }
@@ -72,6 +75,7 @@ pub struct PickWorld {
     pub fluid: Vec<u8>,
     pub block_names: Vec<String>,
     pub liquid_names: Vec<String>,
+    pub sync: Option<crate::sync_trust::SyncGrid>,
 }
 
 impl PickIndex {
@@ -97,6 +101,7 @@ impl PickIndex {
             half_width,
             half_height,
             chunk_size: chunk_size as u32,
+            sync: world.sync,
             blocks: world.blocks,
             fluid: world.fluid,
             block_names: world.block_names,
@@ -113,8 +118,39 @@ impl PickIndex {
         visible_types: &[u32],
         visible_objects: &[u32],
     ) -> PickResult {
+        self.pick_layers(
+            world_x,
+            world_y,
+            Some((visible_types, visible_objects)),
+            false,
+        )
+    }
+
+    pub(crate) fn pick_layers(
+        &self,
+        world_x: f32,
+        world_y: f32,
+        visibility: Option<(&[u32], &[u32])>,
+        include_sync: bool,
+    ) -> PickResult {
         let block_x = (world_x + self.half_width).floor() as i32;
         let block_y = (world_y + self.half_height).floor() as i32;
+        let sync = if include_sync
+            && (0..self.width as i32).contains(&block_x)
+            && (0..self.height as i32).contains(&block_y)
+        {
+            self.sync
+                .as_ref()
+                .and_then(|grid| grid.pick(block_x, block_y))
+        } else {
+            None
+        };
+        let Some((visible_types, visible_objects)) = visibility else {
+            return PickResult {
+                sync,
+                ..Default::default()
+            };
+        };
         let block = self
             .block_at(block_x, block_y)
             .map(|(block_id, fluid)| PickBlock {
@@ -166,7 +202,11 @@ impl PickIndex {
                 y: (object.bounds[1] + object.bounds[3]) * 0.5,
             })
             .collect();
-        PickResult { block, objects }
+        PickResult {
+            block,
+            objects,
+            sync,
+        }
     }
 
     fn block_at(&self, x: i32, y: i32) -> Option<(u16, u8)> {
@@ -181,12 +221,6 @@ impl PickIndex {
     }
 }
 
-fn bit_set(words: &[u32], id: u32) -> bool {
-    words
-        .get((id >> 5) as usize)
-        .is_some_and(|word| word & (1 << (id & 31)) != 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +233,7 @@ mod tests {
                 half_width: 4.0,
                 half_height: 4.0,
                 chunk_size: 4,
+                sync: None,
                 blocks: vec![1; 64],
                 fluid: vec![0; 64],
                 block_names: vec!["air".to_owned(), "stone".to_owned()],
@@ -233,6 +268,25 @@ mod tests {
         assert!(result.objects.is_empty());
         let result = index().pick(0.0, 0.0, &[0b11], &[0b0]);
         assert!(result.objects.is_empty());
+    }
+
+    #[test]
+    fn sync_only_hover_skips_object_and_block_details() {
+        let mut index = index();
+        let sync = serde_json::from_value(serde_json::json!({
+            "role":"client", "sync_chunk_tiles":3, "grid":[3,3],
+            "tiles":{"region_now":{"x":0,"y":0,"w":3,"h":3}}, "fluid":{"regions":[]}
+        }))
+        .unwrap();
+        index.sync = crate::sync_trust::SyncGrid::build(&sync, index.width, index.height);
+        let result = index.pick_layers(0., 0., None, true);
+        assert!(result.objects.is_empty() && result.block.is_none());
+        assert!(result.sync.unwrap().in_region);
+        // The last chunk extends one tile past the map edge.
+        assert!(index.pick_layers(4., 0., None, true).sync.is_none());
+        let full = index.pick_layers(0., 0., Some((&[0b11], &[0b1000_0000])), true);
+        assert_eq!(full.objects.len(), 1);
+        assert!(full.block.is_some() && full.sync.is_some());
     }
 
     #[test]
