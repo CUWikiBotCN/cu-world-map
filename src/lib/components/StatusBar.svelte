@@ -11,7 +11,7 @@ let { webgpu }: { webgpu: WebgpuStatus } = $props()
   </span>
   <span>
     <span class="notice">{zh.status.notice}</span>
-    <a href="https://github.com/Werewolf-Wu/cu-world-map" target="_blank" rel="noreferrer">
+    <a href="https://github.com/CUWikiBotCN/cu-world-map" target="_blank" rel="noreferrer">
       {zh.status.sourceAndLicense}
     </a>
   </span>

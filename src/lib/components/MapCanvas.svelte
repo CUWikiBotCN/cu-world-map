@@ -779,7 +779,7 @@ function layerKind(s: ExportSummary): string {
           <button onclick={() => toggleChrome(true)}>{zh.panels.hide} <kbd>H</kbd></button>
           <label><input type="checkbox" bind:checked={debug} />{zh.panels.debug}</label>
           <button onclick={() => { menu.hidePopover(); aboutDialog.showModal() }}>{zh.panels.about}</button>
-          <a href="https://github.com/Werewolf-Wu/cu-world-map" target="_blank" rel="noreferrer">{zh.app.source}</a>
+          <a href="https://github.com/CUWikiBotCN/cu-world-map" target="_blank" rel="noreferrer">{zh.app.source}</a>
         </div>
         {#if stats?.lighting_available}
           <button
@@ -862,7 +862,7 @@ function layerKind(s: ExportSummary): string {
       </div>
       <span class="source">
         {#if mode === 'wide'}{zh.status.notice}{/if}
-        <a href="https://github.com/Werewolf-Wu/cu-world-map" target="_blank" rel="noreferrer">
+        <a href="https://github.com/CUWikiBotCN/cu-world-map" target="_blank" rel="noreferrer">
           {zh.status.sourceAndLicense}
         </a>
       </span>
@@ -877,7 +877,7 @@ function layerKind(s: ExportSummary): string {
     {/if}
     <dialog class="key-help" bind:this={aboutDialog} aria-labelledby="about-title" onclose={() => menuButton?.focus()}>
       <h2 id="about-title">{zh.panels.about}</h2>
-      <p>{zh.app.title} · {version}</p><p>{zh.status.notice} <a href="https://github.com/Werewolf-Wu/cu-world-map" target="_blank" rel="noreferrer">{zh.status.sourceAndLicense}</a></p>
+      <p>{zh.app.title} · {version}</p><p>{zh.status.notice} <a href="https://github.com/CUWikiBotCN/cu-world-map" target="_blank" rel="noreferrer">{zh.status.sourceAndLicense}</a></p>
       <button type="button" class="tool" onclick={() => aboutDialog.close()}>{zh.map.closeDialog}</button>
     </dialog>
     <dialog class="key-help" bind:this={helpDialog} aria-labelledby="key-title" onclose={() => {
