@@ -22,7 +22,7 @@ interface PackedHeader {
 
 interface WasmExport {
   summary(): Summary
-  buildScene(): { pack(): [PackedHeader, Uint8Array<ArrayBuffer>[]] }
+  buildScene(settle: boolean): { pack(): [PackedHeader, Uint8Array<ArrayBuffer>[]] }
   free(): void
 }
 
@@ -53,7 +53,7 @@ describe('wasm export reader', () => {
 
   it('transfers atlas and picking data from the synthetic scene', () => {
     const exported = wasm.CuExport.openZip(fixture)
-    const scene = exported.buildScene()
+    const scene = exported.buildScene(true)
     exported.free()
 
     const packed = scene.pack()

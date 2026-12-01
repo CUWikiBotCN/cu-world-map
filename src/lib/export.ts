@@ -9,6 +9,8 @@ let groupConfig: Promise<string> | null = null
 
 interface LoadOptions {
   buildScene?: boolean
+  settle?: boolean
+  signal?: AbortSignal
   onSummary?: (summary: ExportSummary) => void
 }
 
@@ -35,11 +37,12 @@ async function loadGroupConfig(): Promise<string> {
   return groupConfig
 }
 
-/** Read the archive in a worker. Full-buffer inputs are detached when transferred. */
+/** Read the archive in a worker without detaching the caller's bytes. */
 export async function loadExport(
   bytes: Uint8Array,
-  { buildScene = true, onSummary }: LoadOptions = {},
+  { buildScene = true, settle = true, signal, onSummary }: LoadOptions = {},
 ): Promise<LoadedExport> {
+  signal?.throwIfAborted()
   let groupWarning: string | undefined
   let configText: string | null = null
   try {
@@ -49,23 +52,23 @@ export async function loadExport(
     console.warn(groupWarning)
   }
 
-  const zip =
-    bytes.buffer instanceof ArrayBuffer &&
-    bytes.byteOffset === 0 &&
-    bytes.byteLength === bytes.buffer.byteLength
-      ? bytes.buffer
-      : new Uint8Array(bytes).buffer
-  return loadInWorker({ zip, configText, buildScene }, groupWarning, onSummary)
+  signal?.throwIfAborted()
+  const zip = new Uint8Array(bytes).buffer
+  return loadInWorker({ zip, configText, buildScene, settle }, groupWarning, onSummary, signal)
 }
 
 async function loadInWorker(
   request: SceneRequest,
   groupWarning: string | undefined,
   onSummary: LoadOptions['onSummary'],
+  signal: AbortSignal | undefined,
 ): Promise<LoadedExport> {
   const worker = new Worker(new URL('./scene.worker.ts', import.meta.url), { type: 'module' })
+  let onAbort: (() => void) | undefined
   try {
     return await new Promise<LoadedExport>((resolve, reject) => {
+      onAbort = () => reject(signal?.reason)
+      signal?.addEventListener('abort', onAbort, { once: true })
       let summary: ExportSummary | null = null
       worker.onmessage = ({ data }: MessageEvent<SceneResponse>) => {
         const receivedAt = performance.now()
@@ -106,6 +109,7 @@ async function loadInWorker(
       worker.postMessage(request, [request.zip])
     })
   } finally {
+    if (onAbort) signal?.removeEventListener('abort', onAbort)
     worker.terminate()
   }
 }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cu_world_map_core::{Export, GroupRegistry};
-use cu_world_map_render::build_scene;
+use cu_world_map_render::{SceneOptions, build_scene, build_scene_with_options};
 use serde_json::Value;
 
 const SYNTHETIC: &[u8] = include_bytes!("../../../fixtures/synthetic.cuwe.zip");
@@ -43,6 +43,30 @@ impl Drop for DirectoryExport {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn scene_options_control_whether_fluid_settles() {
+    let directory = DirectoryExport::synthetic();
+    let cells = 128 * 128;
+    directory.write("blocks.u16le.bin", &vec![0; cells * 2]);
+    let mut fluid = vec![0; cells];
+    let bottom = 2 * 128;
+    fluid[bottom + 1] = 1;
+    directory.write("fluid.u8.bin", &fluid);
+    let export = Export::open_directory(directory.path()).unwrap();
+    let groups = GroupRegistry::embedded();
+
+    let raw = build_scene_with_options(&export, &groups, SceneOptions { settle: false }).unwrap();
+    assert_eq!(raw.pick.fluid, fluid);
+    assert_eq!(raw.stats.liquid_instances, 1);
+
+    let settled =
+        build_scene_with_options(&export, &groups, SceneOptions { settle: true }).unwrap();
+    fluid.swap(bottom, bottom + 1);
+    assert_eq!(settled.pick.fluid, fluid);
+    assert_eq!(settled.stats.liquid_instances, 0);
+    assert_eq!(build_scene(&export, &groups).unwrap().pick.fluid, fluid);
 }
 
 #[test]

@@ -198,6 +198,23 @@ describe('view settings store', () => {
     expect(applied).toHaveLength(1)
   })
 
+  it('persists liquid settling without calling the runtime settings applier', async () => {
+    const { setItem } = stubStorage(undefined)
+    const { bindViewSettingsApplier, setLiquidSettle, viewSettings } = await reloadStore()
+    const apply = vi.fn()
+    bindViewSettingsApplier(apply)
+
+    setLiquidSettle(false)
+
+    expect(viewSettings.liquids.settle).toBe(false)
+    expect(apply).not.toHaveBeenCalled()
+    expect(setItem).toHaveBeenCalledExactlyOnceWith(STORAGE_KEY, expect.any(String))
+    expect(JSON.parse(setItem.mock.calls[0][1])).toMatchObject({
+      custom: true,
+      settings: { liquids: { settle: false } },
+    })
+  })
+
   it.each<{ key: PresetKey; overrides: Partial<ViewSettings> }>([
     { key: 'game', overrides: {} },
     {

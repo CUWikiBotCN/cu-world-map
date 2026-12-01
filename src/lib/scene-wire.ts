@@ -9,6 +9,7 @@ export interface SceneRequest {
   zip: ArrayBuffer
   configText: string | null
   buildScene: boolean
+  settle: boolean
 }
 
 export interface WorkerPhase {

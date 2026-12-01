@@ -9,6 +9,7 @@ import {
   type PresetKey,
   presetState,
   resetViewSettings,
+  setLiquidSettle,
   updateViewSettings,
   viewSettings,
 } from '../stores/view-settings.svelte'
@@ -417,6 +418,14 @@ function parseColor(value: string): [number, number, number] {
         </label>
 
         <div class="group-title">{zh.map.liquids}</div>
+        <label class="check">
+          <input
+            type="checkbox"
+            checked={viewSettings.liquids.settle}
+            onchange={(event) => setLiquidSettle(event.currentTarget.checked)}
+          />
+          {zh.display.advanced.liquidSettle}
+        </label>
         <label class="field">
           <span>{zh.display.advanced.liquidShading}</span>
           <select

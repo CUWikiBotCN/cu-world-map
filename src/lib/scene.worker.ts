@@ -16,7 +16,7 @@ worker.onmessageerror = () => {
   } satisfies SceneResponse)
 }
 
-async function loadScene({ zip, configText, buildScene }: SceneRequest) {
+async function loadScene({ zip, configText, buildScene, settle }: SceneRequest) {
   try {
     await init()
     const timeOrigin = performance.timeOrigin
@@ -42,7 +42,7 @@ async function loadScene({ zip, configText, buildScene }: SceneRequest) {
       if (!buildScene) return
 
       buildStart = performance.now()
-      scene = handle.buildScene()
+      scene = handle.buildScene(settle)
       buildEnd = performance.now()
     } finally {
       handle.free()

@@ -287,6 +287,10 @@ export const presetState = $state<PresetState>({
 function applyAndPersistSettings() {
   const settings = $state.snapshot(viewSettings) as ViewSettings
   applier?.(settings)
+  persistSettings(settings)
+}
+
+function persistSettings(settings: ViewSettings) {
   try {
     globalThis.localStorage?.setItem(
       SETTINGS_STORAGE_KEY,
@@ -322,4 +326,10 @@ export function updateViewSettings(mutate: (settings: ViewSettings) => void) {
   mutate(viewSettings)
   presetState.custom = true
   applyAndPersistSettings()
+}
+
+export function setLiquidSettle(settle: boolean) {
+  viewSettings.liquids.settle = settle
+  presetState.custom = true
+  persistSettings($state.snapshot(viewSettings) as ViewSettings)
 }

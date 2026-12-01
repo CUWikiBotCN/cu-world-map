@@ -1,5 +1,5 @@
 <script lang="ts">
-import { onMount } from 'svelte'
+import { onMount, untrack } from 'svelte'
 import DropOverlay from './lib/components/DropOverlay.svelte'
 import MapCanvas from './lib/components/MapCanvas.svelte'
 import OpenDialog from './lib/components/OpenDialog.svelte'
@@ -9,6 +9,7 @@ import TopBar from './lib/components/TopBar.svelte'
 import { dropFiles } from './lib/drop-files'
 import { loadExport } from './lib/export'
 import type { SceneParts } from './lib/scene-wire'
+import { setLiquidSettle, viewSettings } from './lib/stores/view-settings.svelte'
 import { zh } from './lib/strings/zh'
 import { detectWebgpu, type WebgpuStatus } from './lib/webgpu'
 import type { ExportSummary } from './types'
@@ -25,12 +26,66 @@ let dropActive = $state(false)
 let webgpu = $state<WebgpuStatus>('checking')
 let viewerStartedAt = $state(0)
 let fileInput = $state<HTMLInputElement | null>(null)
+let mapCanvas = $state<ReturnType<typeof MapCanvas>>()
+let sourceBytes: Uint8Array | null = null
+let appliedSettle = true
+let requestedSettle = true
+let rebuild = $state<AbortController | null>(null)
+let rebuildError = $state('')
 
 onMount(() => {
   void detectWebgpu().then((status) => {
     webgpu = status
   })
+  return abortRebuild
 })
+
+$effect(() => {
+  const settle = viewSettings.liquids.settle
+  if (busy) return
+  untrack(() => {
+    if (!sourceBytes || settle === requestedSettle) return
+    requestedSettle = settle
+    abortRebuild()
+    rebuildError = ''
+    if (settle !== appliedSettle) void rebuildScene(sourceBytes, settle)
+  })
+})
+
+function abortRebuild() {
+  rebuild?.abort()
+  rebuild = null
+}
+
+function restoreAppliedSettle() {
+  requestedSettle = appliedSettle
+  setLiquidSettle(appliedSettle)
+}
+
+function cancelRebuild() {
+  abortRebuild()
+  restoreAppliedSettle()
+}
+
+async function rebuildScene(bytes: Uint8Array, settle: boolean) {
+  const controller = new AbortController()
+  rebuild = controller
+  try {
+    const next = await loadExport(bytes, { settle, signal: controller.signal })
+    if (controller.signal.aborted || viewSettings.liquids.settle !== settle) return
+    if (!next.scene || !mapCanvas) throw new Error(zh.errors.canvasNotMounted)
+    mapCanvas.replaceScene(next.scene)
+    summary = next.summary
+    appliedSettle = settle
+  } catch (cause) {
+    if (!controller.signal.aborted && viewSettings.liquids.settle === settle) {
+      restoreAppliedSettle()
+      rebuildError = zh.errors.sceneRebuildFailed(errorText(cause))
+    }
+  } finally {
+    if (rebuild === controller) rebuild = null
+  }
+}
 
 function openPicker() {
   if (busy || !fileInput) return
@@ -51,6 +106,9 @@ async function handleFile(file: File | undefined) {
   }
 
   busy = true
+  abortRebuild()
+  rebuildError = ''
+  sourceBytes = null
   error = ''
   mapError = ''
   summary = null
@@ -62,8 +120,10 @@ async function handleFile(file: File | undefined) {
   let handedOff = false
   try {
     const bytes = new Uint8Array(await file.arrayBuffer())
+    const settle = viewSettings.liquids.settle
     const { scene: next } = await loadExport(bytes, {
       buildScene: webgpu !== 'missing',
+      settle,
       onSummary: (value) => {
         summary = value
       },
@@ -72,6 +132,9 @@ async function handleFile(file: File | undefined) {
       mapError = zh.errors.webgpuUnavailable
       return
     }
+    sourceBytes = bytes
+    appliedSettle = settle
+    requestedSettle = settle
     viewerStartedAt = startedAt
     scene = next
     sceneVersion += 1
@@ -111,6 +174,7 @@ function errorText(cause: unknown): string {
 
   {#if summary}
     <MapCanvas
+      bind:this={mapCanvas}
       {scene}
       {sceneVersion}
       {summary}
@@ -118,6 +182,9 @@ function errorText(cause: unknown): string {
       onPick={openPicker}
       onStarted={handleStarted}
       error={mapError}
+      rebuilding={rebuild !== null}
+      {rebuildError}
+      onCancelRebuild={cancelRebuild}
     />
     <SummaryPanel {summary} {fileName} {fileSize} />
   {:else}

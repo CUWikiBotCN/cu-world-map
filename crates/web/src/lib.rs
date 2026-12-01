@@ -3,7 +3,9 @@
 mod scene_transfer;
 
 use cu_world_map_core::{Export, GroupRegistry};
-use cu_world_map_render::scene::{Scene, SceneStats, build_scene, build_scene_profiled};
+use cu_world_map_render::scene::{
+    Scene, SceneOptions, SceneStats, build_scene_profiled, build_scene_with_options,
+};
 use cu_world_map_render::{Renderer, ViewCamera};
 use scene_transfer::ViewerMetadata;
 use serde::Serialize;
@@ -71,8 +73,9 @@ impl CuExport {
     }
 
     #[wasm_bindgen(js_name = buildScene)]
-    pub fn build_scene(&self) -> Result<WorkerScene, JsValue> {
-        let scene = build_scene(&self.inner, &self.groups).map_err(to_js)?;
+    pub fn build_scene(&self, settle: bool) -> Result<WorkerScene, JsValue> {
+        let scene = build_scene_with_options(&self.inner, &self.groups, SceneOptions { settle })
+            .map_err(to_js)?;
         let world = self.inner.world();
         let viewer = ViewerMetadata {
             focus: world
@@ -256,6 +259,29 @@ impl MapViewer {
         self.surface.configure(&self.device, &self.config);
         self.camera.viewport = [width as f32, height as f32];
         self.camera.clamp_center(self.half_width, self.half_height);
+    }
+
+    /// Upload the replacement before changing the active renderer. The surface and camera stay live.
+    #[wasm_bindgen(js_name = replaceSceneFromParts)]
+    pub fn replace_scene_from_parts(
+        &mut self,
+        header: JsValue,
+        buffers: js_sys::Array,
+    ) -> Result<(), JsValue> {
+        let (scene, viewer) = scene_transfer::unpack(header, buffers)?;
+        let mut renderer = Renderer::new(&self.device, &self.queue, &scene, self.render_format);
+        renderer.apply(&self.settings);
+
+        self.renderer = renderer;
+        self.focus = viewer.focus;
+        self.half_width = scene.half_width;
+        self.half_height = scene.half_height;
+        self.chunk_size = viewer.chunk_size;
+        self.chunk_cols = viewer.chunk_cols;
+        self.chunk_rows = viewer.chunk_rows;
+        self.scene = scene.stats;
+        self.camera.clamp_center(self.half_width, self.half_height);
+        Ok(())
     }
 
     #[wasm_bindgen(js_name = "focusCamera")]

@@ -43,6 +43,8 @@ export const zh = {
     blockUnit: '物块',
     preparing: '准备地图…',
     preparingOverlay: '正在准备地图…',
+    rebuilding: '重建场景…',
+    cancelRebuild: '取消',
     hint: '拖动平移，滚轮或双击缩放。换文件可直接把 .cuwe.zip 拖进窗口；文件只在本地读取，不会上传。',
   },
   zoom: {
@@ -144,6 +146,7 @@ export const zh = {
       posterizeSteps: '色阶级数',
       overrideBrightness: '覆盖亮度',
       brightness: '亮度',
+      liquidSettle: '沉降液体（需重建场景）',
       liquidShading: '液体着色',
       gameShading: '游戏着色器',
       flatShading: '纯色',
@@ -257,6 +260,7 @@ export const zh = {
     exportFileRequired: '请选择 CuWorldExport 导出的 .cuwe.zip 文件',
     webgpuUnavailable: '当前浏览器没有可用的 WebGPU',
     canvasNotMounted: '地图画布没有挂载',
+    sceneRebuildFailed: (message: string) => `重建场景失败，仍显示原地图：${message}`,
     missingPng: '浏览器没有返回 PNG',
   },
 } as const

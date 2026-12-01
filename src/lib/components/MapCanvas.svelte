@@ -1,5 +1,5 @@
 <script lang="ts">
-import { untrack } from 'svelte'
+import { onDestroy, untrack } from 'svelte'
 import type { ExportSummary, PickResult, ViewerStats } from '../../types'
 import { createViewer, type MapViewer } from '../export'
 import { formatBytes, formatCount } from '../format'
@@ -24,6 +24,9 @@ let {
   onPick,
   onStarted,
   error = '',
+  rebuilding,
+  rebuildError,
+  onCancelRebuild,
 }: {
   scene: SceneParts | null
   sceneVersion: number
@@ -32,6 +35,9 @@ let {
   onPick: () => void
   onStarted: () => void
   error?: string
+  rebuilding: boolean
+  rebuildError: string
+  onCancelRebuild: () => void
 } = $props()
 
 let canvas = $state<HTMLCanvasElement | null>(null)
@@ -74,6 +80,17 @@ $effect(() => {
     stopViewer()
   }
 })
+
+onDestroy(stopViewer)
+
+export function replaceScene(parts: SceneParts) {
+  if (!viewer) throw new Error(zh.errors.canvasNotMounted)
+  viewer.replaceSceneFromParts(parts.header, parts.buffers)
+  selection = null
+  viewerError = ''
+  lastStatsAt = Number.NEGATIVE_INFINITY
+  dirty = true
+}
 
 async function start(parts: SceneParts, isCancelled: () => boolean) {
   const element = canvas
@@ -429,6 +446,14 @@ function layerKind(s: ExportSummary): string {
     {:else if panel === 'inspector'}
       <Inspector {summary} {stats} {selection} onClose={() => (panel = null)} />
     {/if}
+    {#if rebuilding}
+      <div class="map-overlay rebuild">
+        <span role="status">{zh.map.rebuilding}</span>
+        <button type="button" onclick={onCancelRebuild}>{zh.map.cancelRebuild}</button>
+      </div>
+    {:else if rebuildError}
+      <div class="map-overlay rebuild error" role="alert">{rebuildError}</div>
+    {/if}
   </div>
   <p class="map-hint">{zh.map.hint}</p>
 </section>
@@ -581,6 +606,27 @@ function layerKind(s: ExportSummary): string {
     border-color: color-mix(in srgb, var(--error) 45%, transparent);
     color: var(--error);
     white-space: normal;
+  }
+
+  .map-overlay.rebuild {
+    inset: auto auto 3rem 50%;
+    z-index: 6;
+    display: flex;
+    align-items: center;
+    gap: 0.7rem;
+    transform: translateX(-50%);
+    pointer-events: none;
+  }
+
+  .rebuild button {
+    padding: 0.18rem 0.45rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    background: var(--surface);
+    font: inherit;
+    cursor: pointer;
+    pointer-events: auto;
   }
 
   .map-hint {

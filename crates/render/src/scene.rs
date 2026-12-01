@@ -280,11 +280,30 @@ impl From<&DocumentError> for SceneError {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SceneOptions {
+    pub settle: bool,
+}
+
+impl Default for SceneOptions {
+    fn default() -> Self {
+        Self { settle: true }
+    }
+}
+
 /// Wall-clock duration of each `build_scene` phase, in milliseconds.
 pub type ScenePhases = Vec<(&'static str, f64)>;
 
 pub fn build_scene(export: &Export, groups: &GroupRegistry) -> Result<Scene, SceneError> {
-    build_scene_inner(export, groups, &mut PhaseTimer::disabled())
+    build_scene_with_options(export, groups, SceneOptions::default())
+}
+
+pub fn build_scene_with_options(
+    export: &Export,
+    groups: &GroupRegistry,
+    options: SceneOptions,
+) -> Result<Scene, SceneError> {
+    build_scene_inner(export, groups, options, &mut PhaseTimer::disabled())
 }
 
 /// Build the scene and time each phase with `now` (milliseconds, monotonic).
@@ -294,7 +313,7 @@ pub fn build_scene_profiled(
     now: &dyn Fn() -> f64,
 ) -> Result<(Scene, ScenePhases), SceneError> {
     let mut timer = PhaseTimer::new(now);
-    let scene = build_scene_inner(export, groups, &mut timer)?;
+    let scene = build_scene_inner(export, groups, SceneOptions::default(), &mut timer)?;
     timer.mark("assemble");
     Ok((scene, timer.phases))
 }
@@ -334,6 +353,7 @@ impl<'a> PhaseTimer<'a> {
 fn build_scene_inner(
     export: &Export,
     groups: &GroupRegistry,
+    options: SceneOptions,
     timer: &mut PhaseTimer<'_>,
 ) -> Result<Scene, SceneError> {
     let document = export.document();
@@ -532,13 +552,19 @@ fn build_scene_inner(
         .collect();
 
     let mut block_instances = 0u64;
-    let mut solid = vec![false; cells as usize];
+    let mut solid = if options.settle {
+        vec![false; cells as usize]
+    } else {
+        Vec::new()
+    };
     let mut cell = 0usize;
     for x in 0..width {
         for y in 0..height {
             let block = block_ids[cell];
             let code = xforms[cell];
-            solid[cell] = block != 0;
+            if options.settle {
+                solid[cell] = block != 0;
+            }
             cell += 1;
             if block == 0 {
                 continue;
@@ -587,8 +613,13 @@ fn build_scene_inner(
             message: format!("{} bytes, expected {cells}", fluid.len()),
         });
     }
-    let fluid = settle_fluid(fluid, &solid, width, height);
-    timer.mark("settle_fluid");
+    let fluid = if options.settle {
+        let settled = settle_fluid(fluid, &solid, width, height);
+        timer.mark("settle_fluid");
+        settled
+    } else {
+        fluid
+    };
     let liquid_colors: Vec<[f32; 4]> = liquids
         .liquids
         .iter()
