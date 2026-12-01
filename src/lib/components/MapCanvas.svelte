@@ -11,6 +11,7 @@ import {
   updateViewSettings,
   viewSettings,
 } from '../stores/view-settings.svelte'
+import DisplayPanel from './DisplayPanel.svelte'
 import ZoomControls from './ZoomControls.svelte'
 
 let {
@@ -39,9 +40,7 @@ let frame = 0
 let dirty = true
 let stats = $state<ViewerStats | null>(null)
 let viewerError = $state('')
-let worldOn = $state(true)
-let playerOn = $state(true)
-let sceneOn = $state(true)
+let showDisplay = $state(false)
 let dragging = $state(false)
 let resizeObserver: ResizeObserver | null = null
 let pointerId: number | null = null
@@ -95,14 +94,10 @@ async function start(parts: SceneParts, isCancelled: () => boolean) {
     }
     viewer = created
     ready = true
-    worldOn = true
-    playerOn = true
-    sceneOn = true
     resizeObserver = new ResizeObserver(onResize)
     resizeObserver.observe(host)
     onResize()
     applyViewSettings()
-    applyCategoryLayers()
     viewer.focusCamera()
     running = true
     dirty = true
@@ -251,11 +246,6 @@ function applyViewSettings(settings: ViewSettings = $state.snapshot(viewSettings
   dirty = true
 }
 
-function applyCategoryLayers() {
-  viewer?.setLayers(worldOn, playerOn, sceneOn)
-  dirty = true
-}
-
 function toggleLighting() {
   if (!viewer) return
   updateViewSettings((settings) => {
@@ -273,21 +263,6 @@ function toggleLiquids() {
   updateViewSettings((settings) => {
     settings.liquids.enabled = !settings.liquids.enabled
   })
-}
-
-function toggleWorld() {
-  worldOn = !worldOn
-  applyCategoryLayers()
-}
-
-function togglePlayer() {
-  playerOn = !playerOn
-  applyCategoryLayers()
-}
-
-function toggleScene() {
-  sceneOn = !sceneOn
-  applyCategoryLayers()
 }
 
 function toggleFullbright() {
@@ -370,27 +345,8 @@ function layerKind(s: ExportSummary): string {
         aria-pressed={viewSettings.liquids.enabled}
         onclick={toggleLiquids}>液体</button
       >
-      <button
-        type="button"
-        class:off={!worldOn}
-        aria-pressed={worldOn}
-        title="导出里的 Unity world 分类"
-        onclick={toggleWorld}>世界</button
-      >
-      <button
-        type="button"
-        class:off={!playerOn}
-        aria-pressed={playerOn}
-        title="导出里的 Unity player 分类"
-        onclick={togglePlayer}>玩家</button
-      >
-      <button
-        type="button"
-        class:off={!sceneOn}
-        aria-pressed={sceneOn}
-        title="导出里的 Unity scene 分类"
-        onclick={toggleScene}>场景</button
-      >
+      <span class="divider"></span>
+      <button type="button" class:on={showDisplay} aria-pressed={showDisplay} onclick={() => (showDisplay = !showDisplay)}>显示</button>
       <span class="divider"></span>
       {#if stats?.lighting_available}
         <button
@@ -421,6 +377,9 @@ function layerKind(s: ExportSummary): string {
     {/if}
     {#if displayError}
       <div class="map-overlay error">{displayError}</div>
+    {/if}
+    {#if showDisplay && stats}
+      <DisplayPanel {stats} onClose={() => (showDisplay = false)} />
     {/if}
   </div>
   <p class="map-hint">

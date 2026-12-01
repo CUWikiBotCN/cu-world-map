@@ -367,7 +367,7 @@ impl MapViewer {
 
     pub fn stats(&self) -> Result<JsValue, JsValue> {
         let visible_chunks = self.count_visible_chunks();
-        serde_wasm_bindgen::to_value(&ViewerStats {
+        let stats = ViewerStats {
             camera: self.camera.center,
             pixels_per_unit: self.camera.pixels_per_unit,
             visible_chunks,
@@ -376,8 +376,9 @@ impl MapViewer {
             lighting_enabled: self.renderer.lighting_enabled(),
             wasm_memory_bytes: core::arch::wasm32::memory_size(0) as u64 * 65_536,
             scene: self.scene.clone(),
-        })
-        .map_err(to_js)
+        };
+        let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
+        stats.serialize(&serializer).map_err(to_js)
     }
 
     fn count_visible_chunks(&self) -> u32 {
