@@ -1,10 +1,11 @@
 #![cfg(target_arch = "wasm32")]
 
-use std::sync::Arc;
+mod scene_transfer;
 
 use cu_world_map_core::{Export, GroupRegistry};
-use cu_world_map_render::scene::{SceneStats, build_scene, build_scene_profiled};
+use cu_world_map_render::scene::{Scene, SceneStats, build_scene, build_scene_profiled};
 use cu_world_map_render::{Renderer, ViewCamera};
+use scene_transfer::ViewerMetadata;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -18,11 +19,17 @@ pub fn start() {
 extern "C" {
     #[wasm_bindgen(js_namespace = performance, js_name = now)]
     fn performance_now() -> f64;
+
+    #[wasm_bindgen(js_namespace = performance, js_name = mark)]
+    fn performance_mark(name: &str);
+
+    #[wasm_bindgen(js_namespace = performance, js_name = measure)]
+    fn performance_measure(name: &str, start: &str);
 }
 
 #[wasm_bindgen]
 pub struct CuExport {
-    inner: Arc<Export>,
+    inner: Export,
     groups: GroupRegistry,
 }
 
@@ -32,13 +39,13 @@ impl CuExport {
     pub fn open_zip(bytes: &[u8]) -> Result<CuExport, JsValue> {
         Export::open_zip(bytes)
             .map(|inner| Self {
-                inner: Arc::new(inner),
+                inner,
                 groups: GroupRegistry::embedded(),
             })
             .map_err(to_js)
     }
 
-    /// Replace the player-facing object grouping rules. Call before `createViewer`.
+    /// Replace the player-facing object grouping rules before building the scene.
     #[wasm_bindgen(js_name = "setGroupConfig")]
     pub fn set_group_config(&mut self, json: &str) -> Result<(), JsValue> {
         self.groups = GroupRegistry::parse(json).map_err(to_js)?;
@@ -63,23 +70,56 @@ impl CuExport {
         serde_wasm_bindgen::to_value(&phases).map_err(to_js)
     }
 
-    #[wasm_bindgen(js_name = "createViewer")]
-    pub async fn create_viewer(
-        &self,
-        canvas: web_sys::HtmlCanvasElement,
-        width: u32,
-        height: u32,
-    ) -> Result<MapViewer, JsValue> {
-        MapViewer::create(
-            self.inner.clone(),
-            self.groups.clone(),
-            canvas,
-            width.max(1),
-            height.max(1),
-        )
+    #[wasm_bindgen(js_name = buildScene)]
+    pub fn build_scene(&self) -> Result<WorkerScene, JsValue> {
+        let scene = build_scene(&self.inner, &self.groups).map_err(to_js)?;
+        let world = self.inner.world();
+        let viewer = ViewerMetadata {
+            focus: world
+                .camera
+                .as_ref()
+                .map(|camera| [camera.position[0], camera.position[1]])
+                .unwrap_or([0.0, 0.0]),
+            chunk_size: world.size.chunk_size.max(1),
+            chunk_cols: world.size.chunk_width,
+            chunk_rows: world.size.chunk_height,
+        };
+        Ok(WorkerScene { scene, viewer })
+    }
+}
+
+#[wasm_bindgen]
+pub struct WorkerScene {
+    scene: Scene,
+    viewer: ViewerMetadata,
+}
+
+#[wasm_bindgen]
+impl WorkerScene {
+    pub fn pack(self) -> Result<js_sys::Array, JsValue> {
+        scene_transfer::pack(&self.scene, self.viewer)
+    }
+}
+
+#[wasm_bindgen(js_name = wasmMemoryBytes)]
+pub fn wasm_memory_bytes() -> f64 {
+    core::arch::wasm32::memory_size(0) as f64 * 65_536.0
+}
+
+#[wasm_bindgen(js_name = createViewerFromSceneParts)]
+pub async fn create_viewer_from_scene_parts(
+    header: JsValue,
+    buffers: js_sys::Array,
+    canvas: web_sys::HtmlCanvasElement,
+    width: u32,
+    height: u32,
+) -> Result<MapViewer, JsValue> {
+    performance_mark("cu.viewer.unpack:start");
+    let (scene, viewer) = scene_transfer::unpack(header, buffers)?;
+    performance_measure("cu.viewer.unpack", "cu.viewer.unpack:start");
+    MapViewer::create(scene, viewer, canvas, width.max(1), height.max(1))
         .await
         .map_err(to_js)
-    }
 }
 
 #[wasm_bindgen]
@@ -97,7 +137,6 @@ pub struct MapViewer {
     chunk_size: u32,
     chunk_cols: u32,
     chunk_rows: u32,
-    _groups: GroupRegistry,
     settings: cu_world_map_core::ViewSettings,
     scene: SceneStats,
 }
@@ -116,25 +155,20 @@ struct ViewerStats {
 
 impl MapViewer {
     async fn create(
-        export: Arc<Export>,
-        groups: GroupRegistry,
+        scene: Scene,
+        viewer: ViewerMetadata,
         canvas: web_sys::HtmlCanvasElement,
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        let scene = build_scene(&export, &groups).map_err(|error| error.to_string())?;
-        let stats = scene.stats.clone();
         let half_width = scene.half_width;
         let half_height = scene.half_height;
-        let chunk_size = export.world().size.chunk_size.max(1);
-        let chunk_cols = export.world().size.chunk_width;
-        let chunk_rows = export.world().size.chunk_height;
-        let focus = export
-            .world()
-            .camera
-            .as_ref()
-            .map(|camera| [camera.position[0], camera.position[1]])
-            .unwrap_or([0.0, 0.0]);
+        let ViewerMetadata {
+            focus,
+            chunk_size,
+            chunk_cols,
+            chunk_rows,
+        } = viewer;
 
         let instance = wgpu::Instance::default();
         let surface = instance
@@ -182,7 +216,9 @@ impl MapViewer {
             },
         };
         surface.configure(&device, &config);
+        performance_mark("cu.viewer.upload:start");
         let renderer = Renderer::new(&device, &queue, &scene, render_format);
+        performance_measure("cu.viewer.upload", "cu.viewer.upload:start");
 
         let mut camera = ViewCamera::new(focus, 8.0, [width as f32, height as f32]);
         camera.clamp_center(half_width, half_height);
@@ -201,9 +237,8 @@ impl MapViewer {
             chunk_size,
             chunk_cols,
             chunk_rows,
-            _groups: groups,
             settings: cu_world_map_core::ViewSettings::default(),
-            scene: stats,
+            scene: scene.stats,
         })
     }
 }

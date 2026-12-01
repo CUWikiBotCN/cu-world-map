@@ -8,8 +8,22 @@ interface Summary {
   render: { has_render: boolean }
 }
 
+interface PackedHeader {
+  stats: {
+    block_instances: bigint
+    liquid_instances: bigint
+    object_instances: bigint
+  }
+  atlas_width: number
+  atlas_height: number
+  atlas_pixels: number
+  pick: { blocks: number; fluid: number }
+}
+
 interface WasmExport {
   summary(): Summary
+  buildScene(): { pack(): [PackedHeader, Uint8Array<ArrayBuffer>[]] }
+  free(): void
 }
 
 interface WasmModule {
@@ -27,6 +41,7 @@ describe('wasm export reader', () => {
   it('reads the synthetic fixture', () => {
     const exported = wasm.CuExport.openZip(fixture)
     const summary = exported.summary()
+    exported.free()
 
     expect(summary.layer.index).toBe(2)
     expect(summary.layer.title).toBe('Hollows')
@@ -34,6 +49,29 @@ describe('wasm export reader', () => {
     expect(summary.counts.liquid_cells).toBe(217)
     expect(summary.counts.solid_blocks).toBe(11_265)
     expect(summary.render.has_render).toBe(false)
+  })
+
+  it('transfers atlas and picking data from the synthetic scene', () => {
+    const exported = wasm.CuExport.openZip(fixture)
+    const scene = exported.buildScene()
+    exported.free()
+
+    const packed = scene.pack()
+    const [header, buffers] = structuredClone(packed, {
+      transfer: packed[1].map((buffer) => buffer.buffer),
+    })
+
+    expect(header.stats).toMatchObject({
+      block_instances: 11_265n,
+      liquid_instances: 217n,
+      object_instances: 4n,
+    })
+    expect([header.atlas_width, header.atlas_height]).toEqual([512, 512])
+    expect(buffers[header.atlas_pixels].byteLength).toBe(512 * 512 * 4)
+    expect(buffers[header.pick.blocks].byteLength).toBe(128 * 128 * 2)
+    expect(buffers[header.pick.fluid].reduce((count, cell) => count + Number(cell > 0), 0)).toBe(
+      217,
+    )
   })
 
   it('reports a broken archive', () => {

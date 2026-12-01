@@ -1,15 +1,20 @@
 import type { ExportSummary } from '../types'
-import init, { CuExport, type MapViewer } from '../wasm/cu_world_map_web.js'
+import init, { createViewerFromSceneParts, type MapViewer } from '../wasm/cu_world_map_web.js'
+import type { SceneParts, SceneRequest, SceneResponse, WorkerPhase } from './scene-wire'
 
-export type { CuExport, MapViewer } from '../wasm/cu_world_map_web.js'
+export type { MapViewer } from '../wasm/cu_world_map_web.js'
 
 let initialized: Promise<unknown> | null = null
 let groupConfig: Promise<string> | null = null
 
+interface LoadOptions {
+  buildScene?: boolean
+  onSummary?: (summary: ExportSummary) => void
+}
+
 export interface LoadedExport {
-  handle: CuExport
   summary: ExportSummary
-  groupWarning?: string
+  scene: SceneParts | null
 }
 
 /** The group rules are deployed as data, so editing them needs no wasm rebuild. */
@@ -30,12 +35,11 @@ async function loadGroupConfig(): Promise<string> {
   return groupConfig
 }
 
-/** Read the archive in wasm and return the metadata shown by the UI. */
-export async function loadExport(bytes: Uint8Array): Promise<LoadedExport> {
-  initialized ??= init()
-  await initialized
-  const handle = CuExport.openZip(bytes)
-
+/** Read the archive in a worker. Full-buffer inputs are detached when transferred. */
+export async function loadExport(
+  bytes: Uint8Array,
+  { buildScene = true, onSummary }: LoadOptions = {},
+): Promise<LoadedExport> {
   let groupWarning: string | undefined
   let configText: string | null = null
   try {
@@ -45,30 +49,83 @@ export async function loadExport(bytes: Uint8Array): Promise<LoadedExport> {
     console.warn(groupWarning)
   }
 
-  if (configText !== null) {
-    try {
-      handle.setGroupConfig(configText)
-    } catch (cause) {
-      handle.free()
-      throw cause
-    }
-  }
-
-  const summary = handle.summary() as ExportSummary
-  if (groupWarning) {
-    summary.warnings = [...(summary.warnings ?? []), groupWarning]
-  }
-  return { handle, summary, groupWarning }
+  const zip =
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer
+      : new Uint8Array(bytes).buffer
+  return loadInWorker({ zip, configText, buildScene }, groupWarning, onSummary)
 }
 
-/** Create the WebGPU renderer for an already opened export. */
+async function loadInWorker(
+  request: SceneRequest,
+  groupWarning: string | undefined,
+  onSummary: LoadOptions['onSummary'],
+): Promise<LoadedExport> {
+  const worker = new Worker(new URL('./scene.worker.ts', import.meta.url), { type: 'module' })
+  try {
+    return await new Promise<LoadedExport>((resolve, reject) => {
+      let summary: ExportSummary | null = null
+      worker.onmessage = ({ data }: MessageEvent<SceneResponse>) => {
+        const receivedAt = performance.now()
+        try {
+          if (data.type === 'error') {
+            reject(new Error(data.message))
+            return
+          }
+
+          const offset = data.timeOrigin - performance.timeOrigin
+          if (data.type === 'summary') {
+            measureWorker('openZip', data.openZip, offset)
+            measureWorker('summary', data.summarize, offset)
+            summary = data.summary
+            if (groupWarning) summary.warnings = [...(summary.warnings ?? []), groupWarning]
+            onSummary?.(summary)
+            if (!request.buildScene) resolve({ summary, scene: null })
+            return
+          }
+
+          measureWorker('buildScene', data.buildScene, offset)
+          const detail = { payloadBytes: data.payloadBytes, workerWasmBytes: data.workerWasmBytes }
+          measureWorker('pack', data.pack, offset, detail)
+          const sentAt = offset + data.sentAt
+          performance.measure('cu.export.transfer', {
+            start: sentAt,
+            end: Math.max(sentAt, receivedAt),
+            detail,
+          })
+          if (!summary) throw new Error('地图处理线程未返回导出信息')
+          resolve({ summary, scene: data.parts })
+        } catch (cause) {
+          reject(cause)
+        }
+      }
+      worker.onerror = (event) => reject(new Error(event.message || '地图处理线程发生错误'))
+      worker.onmessageerror = () => reject(new Error('无法读取地图处理线程返回的数据'))
+      worker.postMessage(request, [request.zip])
+    })
+  } finally {
+    worker.terminate()
+  }
+}
+
+function measureWorker(name: string, phase: WorkerPhase, offset: number, detail?: object) {
+  performance.measure(`cu.export.${name}`, {
+    start: offset + phase.start,
+    end: offset + phase.end,
+    detail,
+  })
+}
+
+/** Reconstruct the worker scene and create the renderer on the canvas's thread. */
 export async function createViewer(
-  handle: CuExport,
+  scene: SceneParts,
   canvas: HTMLCanvasElement,
   width: number,
   height: number,
 ): Promise<MapViewer> {
   initialized ??= init()
   await initialized
-  return handle.createViewer(canvas, width, height)
+  return createViewerFromSceneParts(scene.header, scene.buffers, canvas, width, height)
 }

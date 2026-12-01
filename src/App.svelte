@@ -1,7 +1,8 @@
 <script lang="ts">
 import { onMount, tick } from 'svelte'
-import { type CuExport, createViewer, loadExport, type MapViewer } from './lib/export'
+import { createViewer, loadExport, type MapViewer } from './lib/export'
 import { formatBytes, formatCount, formatTimestamp } from './lib/format'
+import type { SceneParts } from './lib/scene-wire'
 import type { ExportSummary, ViewerStats } from './types'
 
 let summary = $state<ExportSummary | null>(null)
@@ -28,6 +29,7 @@ let running = false
 let frame = 0
 let dirty = true
 let lastStatsAt = 0
+let firstFrameStart: number | null = null
 let resizeObserver: ResizeObserver | null = null
 let pointerId: number | null = null
 let lastPointer: [number, number] = [0, 0]
@@ -117,68 +119,71 @@ async function handleFile(file: File | undefined) {
 
   stopViewer()
   busy = true
+  viewerBusy = true
   error = ''
   viewerError = ''
   summary = null
   fileName = file.name
   fileSize = file.size
 
+  const startedAt = performance.now()
   try {
     const bytes = new Uint8Array(await file.arrayBuffer())
-    const loaded = await loadExport(bytes)
-    summary = loaded.summary
+    const { scene } = await loadExport(bytes, {
+      buildScene: webgpu !== 'missing',
+      onSummary: (value) => {
+        summary = value
+        viewerBusy = webgpu !== 'missing'
+      },
+    })
+    if (scene === null || webgpu === 'missing') {
+      viewerError = '当前浏览器没有可用的 WebGPU'
+      return
+    }
     await tick()
-    await startViewer(loaded.handle)
+    await startViewer(scene, startedAt)
   } catch (cause) {
-    error = errorText(cause)
+    if (summary) {
+      stopViewer()
+      viewerError = errorText(cause)
+    } else {
+      error = errorText(cause)
+    }
   } finally {
     busy = false
+    viewerBusy = false
   }
 }
 
-async function startViewer(handle: CuExport) {
-  stopViewer()
-  viewerBusy = true
-  viewerError = ''
-  if (webgpu === 'missing') {
-    viewerError = '当前浏览器没有可用的 WebGPU'
-    viewerBusy = false
-    return
-  }
-
-  try {
-    const element = canvas
-    if (!element) throw new Error('地图画布没有挂载')
-    const host = element.parentElement
-    if (!host) throw new Error('地图画布没有挂载')
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
-    const rect = host.getBoundingClientRect()
-    const width = Math.max(1, Math.round(rect.width * dpr))
-    const height = Math.max(1, Math.round(rect.height * dpr))
-    element.width = width
-    element.height = height
-    viewer = await createViewer(handle, element, width, height)
-    backgroundsOn = true
-    liquidsOn = true
-    worldOn = true
-    playerOn = true
-    sceneOn = true
-    fullbrightOn = false
-    viewer.setLayers(true, true, true, true, true)
-    viewer.setFullbright(false)
-    viewer.focusCamera()
-    resizeObserver = new ResizeObserver(onResize)
-    resizeObserver.observe(host)
-    running = true
-    dirty = true
-    lastStatsAt = 0
-    stats = viewer.stats() as ViewerStats
-    frame = requestAnimationFrame(loop)
-  } catch (cause) {
-    viewerError = errorText(cause)
-  } finally {
-    viewerBusy = false
-  }
+async function startViewer(scene: SceneParts, startedAt: number) {
+  const element = canvas
+  if (!element) throw new Error('地图画布没有挂载')
+  const host = element.parentElement
+  if (!host) throw new Error('地图画布没有挂载')
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  const rect = host.getBoundingClientRect()
+  const width = Math.max(1, Math.round(rect.width * dpr))
+  const height = Math.max(1, Math.round(rect.height * dpr))
+  element.width = width
+  element.height = height
+  viewer = await createViewer(scene, element, width, height)
+  backgroundsOn = true
+  liquidsOn = true
+  worldOn = true
+  playerOn = true
+  sceneOn = true
+  fullbrightOn = false
+  viewer.setLayers(true, true, true, true, true)
+  viewer.setFullbright(false)
+  viewer.focusCamera()
+  resizeObserver = new ResizeObserver(onResize)
+  resizeObserver.observe(host)
+  running = true
+  dirty = true
+  lastStatsAt = 0
+  stats = viewer.stats() as ViewerStats
+  firstFrameStart = startedAt
+  frame = requestAnimationFrame(loop)
 }
 
 function onResize() {
@@ -200,7 +205,14 @@ function loop(time: number) {
   if (dirty && viewer) {
     dirty = false
     try {
+      const drawStart = firstFrameStart === null ? 0 : performance.now()
       viewer.draw()
+      if (firstFrameStart !== null) {
+        const end = performance.now()
+        performance.measure('cu.viewer.firstDraw', { start: drawStart, end })
+        performance.measure('cu.export.firstFrame', { start: firstFrameStart, end })
+        firstFrameStart = null
+      }
       if (time - lastStatsAt > 500) {
         stats = viewer.stats() as ViewerStats
         lastStatsAt = time
@@ -216,6 +228,7 @@ function stopViewer() {
   running = false
   if (frame) cancelAnimationFrame(frame)
   frame = 0
+  firstFrameStart = null
   resizeObserver?.disconnect()
   resizeObserver = null
   if (viewer) {

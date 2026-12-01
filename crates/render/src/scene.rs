@@ -49,7 +49,8 @@ pub struct Lighting {
     pub falloff_pixels: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub struct PointLight {
     pub center: [f32; 2],
     pub outer_radius: f32,
@@ -128,7 +129,7 @@ pub struct Scene {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
 pub struct PostSettings {
     pub posterize_steps: f32,
     pub brightness: f32,
@@ -164,6 +165,8 @@ pub struct WallHoles {
     pub holes: Vec<WallHole>,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub struct WallHole {
     pub instance: Instance,
     pub tint: [f32; 4],
@@ -185,7 +188,7 @@ pub struct ChunkInstances {
     pub liquid_count: u32,
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct TypeMeta {
     pub key: String,
     pub name: String,
@@ -205,7 +208,7 @@ pub struct ObjectMeta {
     pub player_index: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct SceneStats {
     pub block_instances: u64,
     pub liquid_instances: u64,

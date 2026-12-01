@@ -193,9 +193,11 @@ dependencies = [
 name = "cu-world-map-web"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "console_error_panic_hook",
  "cu-world-map-core",
  "cu-world-map-render",
+ "js-sys",
  "serde",
  "serde-wasm-bindgen",
  "wasm-bindgen",

@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
 pub struct BloomSettings {
     pub threshold: f32,
     pub knee: f32,
