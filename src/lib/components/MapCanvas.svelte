@@ -4,6 +4,7 @@ import type { ExportSummary, PickResult, ViewerStats } from '../../types'
 import { createViewer, type MapViewer } from '../export'
 import { formatBytes, formatCount } from '../format'
 import type { ViewSettings } from '../generated/ViewSettings'
+import { MapGesture } from '../map-gesture'
 import { objectGroupLabel, objectTypeLabel } from '../object-labels'
 import {
   currentLayoutMode,
@@ -76,10 +77,7 @@ let inspectorTab = $state<InspectorTab>('layer')
 let selection = $state<PickResult | null>(null)
 let dragging = $state(false)
 let resizeObserver: ResizeObserver | null = null
-let pointerId: number | null = null
-let lastPointer: [number, number] = [0, 0]
-let pointerStart: [number, number] = [0, 0]
-let pointerMoved = false
+let gesture = new MapGesture()
 let pendingHover: { x: number; y: number; due: number } | null = null
 let hover = $state<{
   x: number
@@ -129,6 +127,7 @@ onDestroy(stopViewer)
 export function replaceScene(parts: SceneParts) {
   if (!viewer) throw new Error(zh.errors.canvasNotMounted)
   closeSaveDialog()
+  resetGesture()
   clearHover()
   viewer.replaceSceneFromParts(parts.header, parts.buffers)
   objectQuery = ''
@@ -203,8 +202,7 @@ function stopViewer() {
   objectQuery = ''
   stats = null
   selection = null
-  pointerId = null
-  dragging = false
+  resetGesture()
 }
 
 function onResize() {
@@ -225,6 +223,7 @@ function onResize() {
 
 function loop(time: number) {
   if (!running) return
+  applyGestureMotion()
   if (pendingHover && time >= pendingHover.due) {
     showHover(pendingHover.x, pendingHover.y)
   }
@@ -269,58 +268,72 @@ function mapInput(node: HTMLCanvasElement) {
   }
 }
 
+function resetGesture() {
+  for (const id of gesture.pointerIds()) {
+    if (canvas?.hasPointerCapture(id)) canvas.releasePointerCapture(id)
+  }
+  gesture = new MapGesture()
+  dragging = false
+}
+
+function applyGestureMotion() {
+  const motion = gesture.takeMotion()
+  if (!motion || !viewer || !canvas) return
+  const rect = canvas.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
+  const sx = canvas.width / rect.width
+  const sy = canvas.height / rect.height
+  const { from, to, factor } = motion
+  if (factor === 1) {
+    viewer.pan((to.x - from.x) * sx, (to.y - from.y) * sy)
+  } else {
+    viewer.zoomBetween(
+      factor,
+      (from.x - rect.left) * sx,
+      (from.y - rect.top) * sy,
+      (to.x - rect.left) * sx,
+      (to.y - rect.top) * sy,
+    )
+  }
+  dirty = true
+}
+
 function onPointerDown(event: PointerEvent) {
   clearHover()
-  if (!viewer || !canvas || event.button !== 0 || pointerId !== null) return
+  if (!viewer || !canvas || event.button !== 0 || imageDialog) return
+  applyGestureMotion()
+  if (!gesture.begin(event)) return
   event.preventDefault()
-  pointerId = event.pointerId
-  lastPointer = [event.clientX, event.clientY]
-  pointerStart = [event.clientX, event.clientY]
-  pointerMoved = false
   dragging = true
   canvas.setPointerCapture(event.pointerId)
 }
 
-function beyondTapThreshold(event: PointerEvent) {
-  return (
-    Math.abs(event.clientX - pointerStart[0]) > 4 || Math.abs(event.clientY - pointerStart[1]) > 4
-  )
-}
-
 function onPointerMove(event: PointerEvent) {
   if (!viewer || !canvas) return
-  if (pointerId === null) {
-    clearHover()
-    if (
-      event.pointerType !== 'touch' &&
-      event.buttons === 0 &&
-      (viewSettings.objectHover ||
-        (viewSettings.syncOverlay && summary.multiplayer?.role === 'client'))
-    ) {
-      pendingHover = { x: event.clientX, y: event.clientY, due: performance.now() + 120 }
-    }
+  if (gesture.active) {
+    gesture.move(event)
     return
   }
-  if (pointerId !== event.pointerId) return
-  if (beyondTapThreshold(event)) pointerMoved = true
-  const rect = canvas.getBoundingClientRect()
-  const scale = canvas.width / Math.max(rect.width, 1)
-  const dx = (event.clientX - lastPointer[0]) * scale
-  const dy = (event.clientY - lastPointer[1]) * scale
-  lastPointer = [event.clientX, event.clientY]
-  viewer.pan(dx, dy)
-  dirty = true
+  clearHover()
+  if (
+    event.pointerType !== 'touch' &&
+    event.buttons === 0 &&
+    (viewSettings.objectHover ||
+      (viewSettings.syncOverlay && summary.multiplayer?.role === 'client'))
+  ) {
+    pendingHover = { x: event.clientX, y: event.clientY, due: performance.now() + 120 }
+  }
 }
 
 function onPointerUp(event: PointerEvent) {
-  if (pointerId !== event.pointerId) return
-  const clicked = !pointerMoved && !beyondTapThreshold(event)
-  pointerId = null
-  dragging = false
-  if (canvas?.hasPointerCapture(event.pointerId)) {
-    canvas.releasePointerCapture(event.pointerId)
-  }
-  if (clicked && event.type === 'pointerup') pickAt(event)
+  if (!gesture.has(event.pointerId)) return
+  const released = event.type === 'pointerup'
+  if (released) gesture.move(event)
+  applyGestureMotion()
+  const tap = gesture.end(event.pointerId, released)
+  dragging = gesture.active
+  if (canvas?.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId)
+  if (tap) pickAt(event)
 }
 
 function clearHover() {
@@ -424,6 +437,7 @@ function toggleLighting() {
 
 function openSaveDialog() {
   if (!viewer || !ready || rebuilding || imageDialog) return
+  resetGesture()
   clearHover()
   saveButton.focus()
   imageDialog = new AbortController()

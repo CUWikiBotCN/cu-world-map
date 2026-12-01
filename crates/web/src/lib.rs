@@ -313,19 +313,25 @@ impl MapViewer {
 
     #[wasm_bindgen(js_name = "zoomAt")]
     pub fn zoom_at(&mut self, factor: f32, x: f32, y: f32) {
+        self.zoom_between(factor, x, y, x, y);
+    }
+
+    /// Keep the world point under the old midpoint anchored to the new midpoint.
+    #[wasm_bindgen(js_name = "zoomBetween")]
+    pub fn zoom_between(&mut self, factor: f32, x: f32, y: f32, to_x: f32, to_y: f32) {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
         let before = self.camera.screen_to_world([x, y]);
         let next = (self.camera.pixels_per_unit * factor)
             .clamp(self.min_pixels_per_unit(), self.max_pixels_per_unit());
-        if (next - self.camera.pixels_per_unit).abs() < f32::EPSILON {
+        if (next - self.camera.pixels_per_unit).abs() < f32::EPSILON && x == to_x && y == to_y {
             return;
         }
         self.camera.pixels_per_unit = next;
         self.camera.center = [
-            before[0] - (x - self.camera.viewport[0] * 0.5) / next,
-            before[1] + (y - self.camera.viewport[1] * 0.5) / next,
+            before[0] - (to_x - self.camera.viewport[0] * 0.5) / next,
+            before[1] + (to_y - self.camera.viewport[1] * 0.5) / next,
         ];
         self.camera.clamp_center(self.half_width, self.half_height);
     }
