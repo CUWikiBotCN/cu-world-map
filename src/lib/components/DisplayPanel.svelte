@@ -1,8 +1,26 @@
 <script lang="ts">
 import type { ViewerStats } from '../../types'
-import { updateViewSettings, viewSettings } from '../stores/view-settings.svelte'
+import {
+  applyPreset,
+  PRESET_LABELS,
+  type PresetKey,
+  presetState,
+  resetViewSettings,
+  updateViewSettings,
+  viewSettings,
+} from '../stores/view-settings.svelte'
 
 let { stats, onClose }: { stats: ViewerStats; onClose: () => void } = $props()
+
+const presetOptions = Object.entries(PRESET_LABELS)
+
+function getPresetSelection(): PresetKey | 'custom' {
+  return presetState.custom ? 'custom' : (presetState.activePreset ?? 'game')
+}
+
+function selectPreset(key: PresetKey | 'custom' | undefined) {
+  if (key && key !== 'custom') applyPreset(key)
+}
 
 const GROUPS = [
   { id: 'players', label: '玩家' },
@@ -147,6 +165,22 @@ function parseColor(value: string): [number, number, number] {
     <strong>显示</strong>
     <button type="button" class="close" aria-label="收起显示面板" onclick={onClose}>×</button>
   </header>
+
+  <div class="preset-row">
+    <select aria-label="显示预设" bind:value={getPresetSelection, selectPreset}>
+      {#if presetState.custom}
+        <option value="custom" disabled>
+          {presetState.activePreset
+            ? `自定义（基于 ${PRESET_LABELS[presetState.activePreset]}）`
+            : '自定义'}
+        </option>
+      {/if}
+      {#each presetOptions as [key, label] (key)}
+        <option value={key}>{label}</option>
+      {/each}
+    </select>
+    <button type="button" onclick={resetViewSettings}>恢复默认</button>
+  </div>
 
   <div class="special">
     {#each specialRows as row (row.id)}
@@ -451,6 +485,14 @@ function parseColor(value: string): [number, number, number] {
     color: var(--accent);
   }
 
+  .preset-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.35rem;
+    padding: 0.4rem 0.6rem;
+    border-bottom: 1px solid var(--border);
+  }
+
   .special {
     padding: 0.35rem 0.45rem;
     border-bottom: 1px solid var(--border);
@@ -479,6 +521,10 @@ function parseColor(value: string): [number, number, number] {
 
   .bulk button {
     flex: 1;
+  }
+
+  .preset-row button,
+  .bulk button {
     padding: 0.25rem 0.4rem;
     border: 1px solid var(--border);
     border-radius: 7px;
@@ -488,6 +534,7 @@ function parseColor(value: string): [number, number, number] {
     cursor: pointer;
   }
 
+  .preset-row button:hover,
   .bulk button:hover {
     border-color: var(--accent);
     color: var(--accent);
@@ -630,6 +677,7 @@ function parseColor(value: string): [number, number, number] {
     font-style: normal;
   }
 
+  .preset-row select,
   .field select,
   .field input[type='number'],
   .field input[type='color'] {
@@ -641,6 +689,10 @@ function parseColor(value: string): [number, number, number] {
     background: var(--surface);
     font: inherit;
     font-size: 0.76rem;
+  }
+
+  .preset-row select {
+    min-width: 0;
   }
 
   .field input[type='color'] {

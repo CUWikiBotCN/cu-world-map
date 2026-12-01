@@ -15,6 +15,17 @@ const SETTINGS_STORAGE_KEY = 'cu-world-map:view-settings:v1'
 const STORAGE_VERSION = 1
 export const FULLBRIGHT_AMBIENT_BOOST = 0.7
 
+export const PRESET_LABELS = {
+  game: '游戏画面',
+  unlit: '全亮地图',
+  dark: '看清暗处',
+  terrain: '只看地形与结构',
+} as const
+
+export type PresetKey = keyof typeof PRESET_LABELS
+
+type PresetState = { activePreset: PresetKey | null; custom: boolean }
+
 const LIGHTING: readonly LightingMode[] = ['game', 'unlit']
 const LIQUID_SHADING: readonly LiquidShading[] = ['game', 'flat']
 const WALLHOLE: readonly WallholeMode[] = ['viewport', 'layer', 'flat']
@@ -56,6 +67,45 @@ function defaultViewSettings(): ViewSettings {
     syncOverlay: false,
     showPlayerNames: true,
   }
+}
+
+function createPreset(key: PresetKey): ViewSettings {
+  const settings = defaultViewSettings()
+  switch (key) {
+    case 'game':
+      break
+    case 'unlit':
+      settings.lighting = 'unlit'
+      settings.post.enabled = false
+      settings.post.colorGrading = false
+      settings.post.bloom = false
+      settings.post.posterize = false
+      settings.post.brightness = 0
+      settings.liquids.shading = 'flat'
+      settings.wallhole = 'flat'
+      settings.wwmr = 'off'
+      break
+    case 'dark':
+      settings.ambientBoost = FULLBRIGHT_AMBIENT_BOOST
+      settings.lightIntensity = 1.3
+      settings.post.bloomIntensity = 0.6
+      settings.post.brightness = 0.25
+      break
+    case 'terrain':
+      settings.ambientBoost = 0.2
+      settings.groups = {
+        creatures: false,
+        corpses: false,
+        plants: false,
+        items: false,
+        traders: false,
+        dangers: false,
+        notes: false,
+        scenery: false,
+      }
+      break
+  }
+  return settings
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -112,8 +162,7 @@ function pickVisibilityMap(value: unknown): Record<string, boolean> {
 }
 
 /** Validate a stored or hand-written value, filling every missing field from the defaults. */
-function sanitizeViewSettings(value: unknown): ViewSettings {
-  const base = defaultViewSettings()
+function sanitizeViewSettings(value: unknown, base: ViewSettings): ViewSettings {
   if (!isRecord(value)) return base
   const post = isRecord(value.post) ? value.post : {}
   const liquids = isRecord(value.liquids) ? value.liquids : {}
@@ -161,29 +210,38 @@ function sanitizeViewSettings(value: unknown): ViewSettings {
   }
 }
 
-export function loadViewSettings(): ViewSettings {
-  const base = defaultViewSettings()
-  let store: Storage | null
-  try {
-    store = globalThis.localStorage ?? null
-  } catch {
-    return { ...base, showPlayerNames: false }
-  }
-  if (!store) return { ...base, showPlayerNames: false }
+function readStoredViewSettings(): PresetState & { settings: ViewSettings } {
+  const defaults = { settings: defaultViewSettings(), activePreset: null, custom: false }
   let raw: string | null
   try {
+    const store = globalThis.localStorage
+    if (!store) {
+      defaults.settings.showPlayerNames = false
+      return defaults
+    }
     raw = store.getItem(SETTINGS_STORAGE_KEY)
   } catch {
-    return { ...base, showPlayerNames: false }
+    defaults.settings.showPlayerNames = false
+    return defaults
   }
-  if (!raw) return base
+  if (!raw) return defaults
   try {
     const parsed: unknown = JSON.parse(raw)
-    if (!isRecord(parsed) || parsed.version !== STORAGE_VERSION) return base
-    return sanitizeViewSettings(parsed.settings)
+    if (!isRecord(parsed) || parsed.version !== STORAGE_VERSION) return defaults
+    const key = parsed.presetKey
+    return {
+      settings: sanitizeViewSettings(parsed.settings, defaults.settings),
+      activePreset:
+        typeof key === 'string' && Object.hasOwn(PRESET_LABELS, key) ? (key as PresetKey) : null,
+      custom: parsed.custom === true,
+    }
   } catch {
-    return base
+    return defaults
   }
+}
+
+export function loadViewSettings(): ViewSettings {
+  return readStoredViewSettings().settings
 }
 
 type Applier = (settings: ViewSettings) => void
@@ -193,22 +251,49 @@ export function bindViewSettingsApplier(next: Applier | null) {
   applier = next
 }
 
-export const viewSettings = $state<ViewSettings>(loadViewSettings())
+const initial = readStoredViewSettings()
+export const viewSettings = $state<ViewSettings>(initial.settings)
+export const presetState = $state<PresetState>({
+  activePreset: initial.activePreset,
+  custom: initial.custom,
+})
 
-function persistSettings(settings: ViewSettings) {
+function applyAndPersistSettings() {
+  const settings = $state.snapshot(viewSettings) as ViewSettings
+  applier?.(settings)
   try {
     globalThis.localStorage?.setItem(
       SETTINGS_STORAGE_KEY,
-      JSON.stringify({ version: STORAGE_VERSION, presetKey: null, settings }),
+      JSON.stringify({
+        version: STORAGE_VERSION,
+        presetKey: presetState.activePreset,
+        custom: presetState.custom,
+        settings,
+      }),
     )
   } catch {
     // Storage can be unavailable in private windows; settings still work in memory.
   }
 }
 
+export function applyPreset(key: PresetKey) {
+  const next = createPreset(key)
+  next.objectSource = viewSettings.objectSource
+  next.hostSyncedOverlay = viewSettings.hostSyncedOverlay
+  next.syncOverlay = viewSettings.syncOverlay
+  next.showPlayerNames = viewSettings.showPlayerNames
+  Object.assign(viewSettings, next)
+  presetState.activePreset = key
+  presetState.custom = false
+  applyAndPersistSettings()
+}
+
+export function resetViewSettings() {
+  applyPreset('game')
+}
+
 export function updateViewSettings(mutate: (settings: ViewSettings) => void) {
   mutate(viewSettings)
-  const next = $state.snapshot(viewSettings) as ViewSettings
-  applier?.(next)
-  persistSettings(next)
+  presetState.custom = true
+  applyAndPersistSettings()
 }
