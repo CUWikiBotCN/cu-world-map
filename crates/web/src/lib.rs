@@ -318,6 +318,9 @@ impl MapViewer {
         let mut settings: cu_world_map_core::ViewSettings =
             serde_wasm_bindgen::from_value(settings).map_err(to_js)?;
         settings.normalize();
+        if settings == self.settings {
+            return Ok(());
+        }
         self.renderer.apply(&settings);
         self.settings = settings;
         Ok(())

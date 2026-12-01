@@ -43,6 +43,32 @@ const DEFAULT_LAYERS: &[MapLayer] = &[
     MapLayer::VolumeLights,
 ];
 
+fn srgb_to_linear(value: f32) -> f64 {
+    if value <= 0.04045 {
+        (value / 12.92) as f64
+    } else {
+        (((value + 0.055) / 1.055).powf(2.4)) as f64
+    }
+}
+
+fn resolve_background(
+    export: wgpu::Color,
+    settings: &cu_world_map_core::BackgroundSettings,
+) -> wgpu::Color {
+    if settings.follow_export {
+        return export;
+    }
+    settings
+        .color
+        .map(|[r, g, b]| wgpu::Color {
+            r: srgb_to_linear(f32::from(r) / 255.0),
+            g: srgb_to_linear(f32::from(g) / 255.0),
+            b: srgb_to_linear(f32::from(b) / 255.0),
+            a: 1.0,
+        })
+        .unwrap_or(export)
+}
+
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -87,6 +113,7 @@ pub struct Renderer {
     post_posterize: bool,
     post_bloom_scale: f32,
     ambient_base: wgpu::Color,
+    export_background: wgpu::Color,
     show_backgrounds: bool,
     show_terrain: bool,
     show_liquids: bool,
@@ -1620,6 +1647,12 @@ impl Renderer {
                 (None, None, None)
             };
         let has_liquids = scene.chunks.iter().any(|chunk| chunk.liquid_count > 0);
+        let export_background = wgpu::Color {
+            r: scene.background[0] as f64,
+            g: scene.background[1] as f64,
+            b: scene.background[2] as f64,
+            a: 1.0,
+        };
         queue.write_buffer(
             &visibility_buffer,
             0,
@@ -1670,6 +1703,7 @@ impl Renderer {
             post_posterize: true,
             post_bloom_scale: 1.0,
             ambient_base: ambient,
+            export_background,
             show_backgrounds: true,
             show_terrain: true,
             show_liquids: true,
@@ -1712,12 +1746,7 @@ impl Renderer {
             below_count: scene.below.len() as u32,
             above,
             above_count: scene.above.len() as u32,
-            background: wgpu::Color {
-                r: 0.0022,
-                g: 0.0034,
-                b: 0.0044,
-                a: 1.0,
-            },
+            background: export_background,
             has_liquids,
             liquid_layers: [None, None],
             lighting_available,
@@ -1780,6 +1809,7 @@ impl Renderer {
     }
 
     pub fn apply(&mut self, settings: &cu_world_map_core::ViewSettings) {
+        self.background = resolve_background(self.export_background, &settings.background);
         self.set_lighting(settings.lighting == cu_world_map_core::LightingMode::Game);
         self.set_ambient_boost(settings.ambient_boost);
         self.show_backgrounds = settings.background_walls;
@@ -3063,7 +3093,52 @@ fn view_matrix(camera: &ViewCamera) -> [[f32; 4]; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::downsample_rgba;
+    use super::{downsample_rgba, resolve_background};
+
+    #[test]
+    fn background_follows_export_by_default() {
+        let export = wgpu::Color {
+            r: 0.1,
+            g: 0.2,
+            b: 0.3,
+            a: 1.0,
+        };
+        let settings = cu_world_map_core::BackgroundSettings::default();
+        assert_eq!(resolve_background(export, &settings), export);
+    }
+
+    #[test]
+    fn custom_background_uses_linear_srgb() {
+        let export = wgpu::Color {
+            r: 0.1,
+            g: 0.2,
+            b: 0.3,
+            a: 1.0,
+        };
+        let settings = cu_world_map_core::BackgroundSettings {
+            follow_export: false,
+            color: Some([255, 128, 0]),
+        };
+        let color = resolve_background(export, &settings);
+        assert!((color.r - 1.0).abs() < 1e-6);
+        assert!((color.g - 0.215_86).abs() < 1e-3);
+        assert_eq!(color.b, 0.0);
+    }
+
+    #[test]
+    fn custom_background_without_color_falls_back_to_export() {
+        let export = wgpu::Color {
+            r: 0.1,
+            g: 0.2,
+            b: 0.3,
+            a: 1.0,
+        };
+        let settings = cu_world_map_core::BackgroundSettings {
+            follow_export: false,
+            color: None,
+        };
+        assert_eq!(resolve_background(export, &settings), export);
+    }
 
     #[test]
     fn downsampling_averages_two_by_two_blocks() {
