@@ -1,5 +1,6 @@
 #![cfg(target_arch = "wasm32")]
 
+mod export;
 mod scene_transfer;
 
 use cu_world_map_core::{Export, GroupRegistry};
@@ -135,6 +136,7 @@ pub struct MapViewer {
     renderer: Renderer,
     camera: ViewCamera,
     focus: [f32; 2],
+    layer_size: [u32; 2],
     half_width: f32,
     half_height: f32,
     chunk_size: u32,
@@ -235,6 +237,7 @@ impl MapViewer {
             renderer,
             camera,
             focus,
+            layer_size: [scene.width, scene.height],
             half_width,
             half_height,
             chunk_size,
@@ -274,6 +277,7 @@ impl MapViewer {
 
         self.renderer = renderer;
         self.focus = viewer.focus;
+        self.layer_size = [scene.width, scene.height];
         self.half_width = scene.half_width;
         self.half_height = scene.half_height;
         self.chunk_size = viewer.chunk_size;

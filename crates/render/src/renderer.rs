@@ -2265,12 +2265,38 @@ impl Renderer {
         view: &wgpu::TextureView,
         camera: &ViewCamera,
     ) {
+        self.draw_region(encoder, view, camera, camera, true);
+    }
+
+    /// Use a single light-map coordinate system for every full-layer tile. Screen-space
+    /// bloom is omitted, while all world-space layers and pointwise post effects are shared.
+    pub fn draw_full_tile(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        tile: &ViewCamera,
+        whole_layer: &ViewCamera,
+    ) {
+        self.draw_region(encoder, view, tile, whole_layer, false);
+    }
+
+    fn draw_region(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        camera: &ViewCamera,
+        light_camera: &ViewCamera,
+        allow_bloom: bool,
+    ) {
         let width = camera.viewport[0].max(0.0).round() as u32;
         let height = camera.viewport[1].max(0.0).round() as u32;
         if width == 0 || height == 0 {
             return;
         }
-        self.ensure_bloom(width, height);
+        let bloom_enabled = allow_bloom && self.post_enabled && self.post_bloom;
+        if bloom_enabled {
+            self.ensure_bloom(width, height);
+        }
         self.search.update(
             &self.device,
             &self.visible_types,
@@ -2286,7 +2312,7 @@ impl Renderer {
             self.ensure_liquid_layers(width, height);
         }
         if lighting {
-            self.ensure_light_map(camera);
+            self.ensure_light_map(light_camera);
             self.render_light_map(encoder);
         }
 
@@ -2367,7 +2393,7 @@ impl Renderer {
             .as_ref()
             .expect("scene target is created above")
             .view;
-        if self.post_enabled && self.post_bloom {
+        if bloom_enabled {
             self.render_bloom(encoder, scene_view);
         }
 
@@ -2391,21 +2417,19 @@ impl Renderer {
         );
         // Single-scale approximation: the exported intensity is tuned for the
         // six-mip URP chain, so the one-scale bloom is scaled down to match.
-        let (bloom_scale, bloom_enabled) = if self.post_enabled
-            && self.post_bloom
-            && let Some(settings) = &self.bloom_settings
-        {
-            (
-                [
-                    settings.intensity * settings.tint[0] * 0.25 * self.post_bloom_scale,
-                    settings.intensity * settings.tint[1] * 0.25 * self.post_bloom_scale,
-                    settings.intensity * settings.tint[2] * 0.25 * self.post_bloom_scale,
-                ],
-                1.0,
-            )
-        } else {
-            ([0.0, 0.0, 0.0], 0.0)
-        };
+        let (bloom_scale, bloom_enabled) =
+            if bloom_enabled && let Some(settings) = &self.bloom_settings {
+                (
+                    [
+                        settings.intensity * settings.tint[0] * 0.25 * self.post_bloom_scale,
+                        settings.intensity * settings.tint[1] * 0.25 * self.post_bloom_scale,
+                        settings.intensity * settings.tint[2] * 0.25 * self.post_bloom_scale,
+                    ],
+                    1.0,
+                )
+            } else {
+                ([0.0, 0.0, 0.0], 0.0)
+            };
         self.queue.write_buffer(
             &self.post_bloom_uniform,
             0,

@@ -61,6 +61,16 @@ impl HeadlessRenderer {
         height: u32,
         camera: &ViewCamera,
     ) -> Result<Vec<u8>, HeadlessError> {
+        self.render_region(width, height, camera, None)
+    }
+
+    fn render_region(
+        &mut self,
+        width: u32,
+        height: u32,
+        camera: &ViewCamera,
+        full_camera: Option<&ViewCamera>,
+    ) -> Result<Vec<u8>, HeadlessError> {
         let size = wgpu::Extent3d {
             width,
             height,
@@ -91,7 +101,12 @@ impl HeadlessRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("headless encoder"),
             });
-        self.renderer.draw(&mut encoder, &view, camera);
+        if let Some(full_camera) = full_camera {
+            self.renderer
+                .draw_full_tile(&mut encoder, &view, camera, full_camera);
+        } else {
+            self.renderer.draw(&mut encoder, &view, camera);
+        }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -176,6 +191,111 @@ fn object_search_rings_follow_the_camera_and_clear_completely() {
         assert_eq!(marked[pixel], 255);
         renderer.renderer.set_search_types(&[]);
         assert_eq!(renderer.render(128, 128, &camera).unwrap(), base);
+    }
+}
+
+#[test]
+fn full_export_tiles_match_one_lit_frame_and_leave_view_bloom_enabled() {
+    use crate::{
+        bloom::BloomSettings,
+        scene::{Lighting, PointLight},
+    };
+    use cu_world_map_core::{Export, GroupRegistry, ViewSettings};
+
+    let export = Export::open_zip(include_bytes!("../../../fixtures/synthetic.cuwe.zip")).unwrap();
+    let mut scene = crate::build_scene(&export, &GroupRegistry::embedded()).unwrap();
+    let light = PointLight {
+        center: [0., 0.],
+        outer_radius: 12.,
+        inner_radius: 2.,
+        color: [0.6, 0.5, 0.3, 1.],
+        direction: [0., 1.],
+        inner_angle: 1.,
+        outer_angle: 1.,
+        falloff: 1.,
+        type_id: 0,
+        owner_id: 0,
+    };
+    scene.lighting = Some(Lighting {
+        ambient: [0.35; 3],
+        points: vec![light],
+        volumes: vec![light],
+        falloff_width: 16,
+        falloff_height: 2,
+        falloff_srgb: false,
+        falloff_pixels: (0..32).flat_map(|i| [((i % 16) * 17) as u8; 4]).collect(),
+    });
+    scene.grading = crate::grading::Grading::from_post_processing(Some(&serde_json::json!({
+        "components": { "ColorAdjustments": { "active": true, "parameters": {
+            "postExposure": { "override": true, "value": 0.3 }
+        } } }
+    })));
+    scene.bloom = Some(BloomSettings {
+        threshold: 0.,
+        knee: 0.1,
+        clamp: 16.,
+        intensity: 2.,
+        tint: [1.; 3],
+        scatter: 0.5,
+    });
+    let mut renderer = match HeadlessRenderer::new(&scene) {
+        Ok(renderer) => renderer,
+        Err(HeadlessError::Adapter(message) | HeadlessError::Device(message)) => {
+            eprintln!("skipping GPU export test: {message}");
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let camera = ViewCamera::new([0., 0.], 8., [256., 192.]);
+    let mut settings = ViewSettings::default();
+    settings.post.posterize_steps = Some(56);
+    settings.post.brightness = Some(0.21);
+    let mut previous = None;
+    for lighting in [
+        cu_world_map_core::LightingMode::Game,
+        cu_world_map_core::LightingMode::Unlit,
+    ] {
+        settings.lighting = lighting;
+        settings.post.bloom = false;
+        renderer.renderer.apply(&settings);
+        let expected = renderer.render(256, 192, &camera).unwrap();
+        if let Some(lit) = previous.replace(expected.clone()) {
+            assert!(lit != expected, "lighting should affect the reference");
+        }
+        settings.post.bloom = true;
+        renderer.renderer.apply(&settings);
+        let mut stitched = vec![0u8; expected.len()];
+        // Asymmetric cuts exercise both axes and camera origins between light-map texels.
+        for (y, h) in [(0u32, 91u32), (91, 101)] {
+            for (x, w) in [(0u32, 113u32), (113, 143)] {
+                let tile = crate::export::ExportTile::new(&camera, x, y, w, h);
+                let [rw, rh] = tile.camera.viewport.map(|v| v as u32);
+                let data = renderer
+                    .render_region(rw, rh, &tile.camera, Some(&camera))
+                    .unwrap();
+                for row in 0..h {
+                    let from = ((row + tile.crop[1]) * rw + tile.crop[0]) as usize * 4;
+                    let to = ((row + y) * 256 + x) as usize * 4;
+                    stitched[to..to + w as usize * 4]
+                        .copy_from_slice(&data[from..from + w as usize * 4]);
+                }
+            }
+        }
+        let changed = expected
+            .iter()
+            .zip(&stitched)
+            .filter(|(a, b)| a.abs_diff(**b) > 2)
+            .count();
+        assert!(changed < 32, "{changed} channels differ after stitching");
+        let view = renderer.render(256, 192, &camera).unwrap();
+        assert!(
+            expected
+                .iter()
+                .zip(view)
+                .filter(|(a, b)| a.abs_diff(*b) > 2)
+                .count()
+                > 100
+        );
     }
 }
 

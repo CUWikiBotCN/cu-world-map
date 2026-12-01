@@ -1,5 +1,5 @@
 <script lang="ts">
-import { onDestroy, untrack } from 'svelte'
+import { onDestroy, tick, untrack } from 'svelte'
 import type { ExportSummary, PickResult, ViewerStats } from '../../types'
 import { createViewer, type MapViewer } from '../export'
 import { formatBytes, formatCount } from '../format'
@@ -15,6 +15,7 @@ import {
 import { zh } from '../strings/zh'
 import DisplayPanel from './DisplayPanel.svelte'
 import Inspector from './Inspector.svelte'
+import SaveImageDialog from './SaveImageDialog.svelte'
 import SyncCellDetails from './SyncCellDetails.svelte'
 import ZoomControls from './ZoomControls.svelte'
 
@@ -43,13 +44,16 @@ let {
 } = $props()
 
 let canvas = $state<HTMLCanvasElement | null>(null)
-let viewer: MapViewer | null = null
+let viewer = $state.raw<MapViewer | null>(null)
 let ready = $state(false)
 let running = false
 let frame = 0
 let dirty = true
 let stats = $state<ViewerStats | null>(null)
 let viewerError = $state('')
+let imageDialog = $state.raw<AbortController | null>(null)
+let dialogRevision = 0
+let saveButton: HTMLButtonElement
 let objectQuery = $state('')
 
 function showSearchMatches(keys: string[]) {
@@ -101,6 +105,7 @@ onDestroy(stopViewer)
 
 export function replaceScene(parts: SceneParts) {
   if (!viewer) throw new Error(zh.errors.canvasNotMounted)
+  closeSaveDialog()
   clearHover()
   viewer.replaceSceneFromParts(parts.header, parts.buffers)
   objectQuery = ''
@@ -155,6 +160,7 @@ async function start(parts: SceneParts, isCancelled: () => boolean) {
 }
 
 function stopViewer() {
+  closeSaveDialog()
   clearHover()
   running = false
   if (frame) cancelAnimationFrame(frame)
@@ -179,6 +185,7 @@ function stopViewer() {
 }
 
 function onResize() {
+  if (imageDialog) return
   const host = canvas?.parentElement
   if (!viewer || !canvas || !host) return
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
@@ -365,6 +372,7 @@ function focusCamera() {
 // wasm-bindgen cannot read Svelte 5 $state proxies (Reflect/serde drop fields);
 // always pass a plain snapshot across the boundary.
 function applyViewSettings(settings: ViewSettings = $state.snapshot(viewSettings) as ViewSettings) {
+  closeSaveDialog()
   clearHover()
   if (!viewer) return
   viewer.apply(settings)
@@ -397,24 +405,26 @@ function toggleFullbright() {
   })
 }
 
-async function savePng() {
-  if (!viewer || !canvas || !summary) return
-  try {
-    viewer.draw()
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas?.toBlob((value) => {
-        if (value) resolve(value)
-        else reject(new Error(zh.errors.missingPng))
-      }, 'image/png')
+function openSaveDialog() {
+  if (!viewer || !ready || rebuilding || imageDialog) return
+  clearHover()
+  saveButton.focus()
+  imageDialog = new AbortController()
+}
+
+function closeSaveDialog(restoreFocus = false) {
+  const revision = ++dialogRevision
+  if (!imageDialog) return
+  imageDialog.abort()
+  imageDialog = null
+  // A viewport resize may have arrived while the export camera was frozen.
+  onResize()
+  if (restoreFocus) {
+    void tick().then(() => {
+      if (revision === dialogRevision && !imageDialog && saveButton?.isConnected) {
+        saveButton.focus({ preventScroll: true })
+      }
     })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `cu-layer-${summary.layer.index}.png`
-    link.click()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
-  } catch (cause) {
-    viewerError = errorText(cause)
   }
 }
 
@@ -513,8 +523,17 @@ function layerKind(s: ExportSummary): string {
           onclick={toggleFullbright}>{zh.map.fullbright.label}</button
         >
       {/if}
-      <button type="button" onclick={savePng}>{zh.map.savePng}</button>
+      <button bind:this={saveButton} type="button" disabled={!ready || rebuilding} onclick={openSaveDialog}>{zh.map.savePng}</button>
     </div>
+    {#if imageDialog && viewer}
+      <SaveImageDialog
+        {viewer}
+        layer={summary.layer.index}
+        bloom={viewSettings.post.enabled && viewSettings.post.bloom}
+        signal={imageDialog.signal}
+        onClose={() => closeSaveDialog(true)}
+      />
+    {/if}
     <div class="map-hud">
       {#if stats}
         <span>{stats.visible_chunks}/{stats.chunk_total} {zh.summary.fields.chunks}</span>

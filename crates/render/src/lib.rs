@@ -5,6 +5,7 @@
 
 pub mod bloom;
 pub mod camera;
+pub mod export;
 pub mod grading;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod headless;
