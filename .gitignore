@@ -24,3 +24,6 @@ tools/
 .DS_Store
 Thumbs.db
 *.log
+.omp/
+WATCHDOG.yml
+/handoffs/

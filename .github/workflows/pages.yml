@@ -1,87 +1,108 @@
-name: Pages
+name: Check and deploy
 
 on:
   push:
+    branches: [main]
+  pull_request:
     branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  native:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          version: 12.23.0
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: native
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
 
-      - uses: actions/setup-node@v5
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 24
           cache: pnpm
-
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-          targets: wasm32-unknown-unknown
-
-      - name: Cache Rust build
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-
-      - name: Install wasm-bindgen
-        run: |
-          curl -fsSL -o wasm-bindgen.tar.gz \
-            https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz
-          tar -xzf wasm-bindgen.tar.gz
-          echo "$PWD/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
-
       - run: pnpm install --frozen-lockfile
-
-      - name: Rust format
-        run: cargo fmt --all --check
-
-      - name: Rust tests
-        run: cargo test --workspace
-
-      - name: Rust clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Frontend check
-        run: pnpm check
-
-      - name: Frontend lint
-        run: pnpm lint
-
-      - name: Frontend tests
-        run: pnpm test
-
-      - run: pnpm build
-
-      - uses: actions/upload-pages-artifact@v3
+      - run: rustup show active-toolchain
+      - name: Normalize Rust source paths
+        run: echo "RUSTFLAGS=--remap-path-prefix=$HOME=/user --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup --remap-path-prefix=$GITHUB_WORKSPACE=/src" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: wasm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install the matching wasm-bindgen CLI
+        working-directory: ${{ runner.temp }}
+        run: |
+          bundle=wasm-bindgen-0.2.130-x86_64-unknown-linux-musl
+          curl --fail --silent --show-error --location --retry 3 -o bindgen.tar.gz "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/$bundle.tar.gz"
+          echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  bindgen.tar.gz" | sha256sum --check
+          tar -xzf bindgen.tar.gz
+          echo "$PWD/$bundle" >> "$GITHUB_PATH"
+      - run: cargo clippy --locked -p cu-world-map-web --target wasm32-unknown-unknown -- -D warnings
+      - run: node scripts/build-wasm.mjs --release
+      - run: pnpm exec svelte-check --tsgo --tsconfig ./tsconfig.json
+      - run: pnpm lint
+      - run: pnpm exec vitest run
+      - run: pnpm exec vite build --base=./
+      - name: Verify the deployable files
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          dist = Path('dist')
+          modules = list(dist.rglob('*.wasm'))
+          assert modules and all(p.read_bytes().startswith(b'\x00asm') for p in modules), 'Missing WebAssembly module'
+          assert (dist / 'CNAME').read_text().strip() == 'map.hao-ming.top'
+          private_paths = re.compile(rb'(?:[A-Z]:[/\\](?:Users|Documents and Settings)[/\\]|/(?:home|Users)/[^/]+/)', re.I)
+          workspace = os.fsencode(os.environ['GITHUB_WORKSPACE'])
+          for path in dist.rglob('*'):
+              if path.is_file():
+                  data = path.read_bytes()
+                  assert not private_paths.search(data) and workspace not in data, f'Absolute build path in {path}'
+          PY
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        if: github.ref == 'refs/heads/main'
         with:
           path: dist
 
   deploy:
-    needs: build
-    runs-on: ubuntu-latest
+    needs: [native, web]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

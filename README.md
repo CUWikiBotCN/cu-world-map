@@ -105,7 +105,7 @@ wasm 为 2.25 MB，gzip 659 kB。L0 两次首帧的差异主要出现在上传�
 
 ## 部署
 
-`public/CNAME` 指向 `map.hao-ming.top`，Pages 工作流在 `.github/workflows/pages.yml`。仓库和 Pages 尚未创建或开启；首次对外操作前会先征求确认。
+[在线查看器](https://werewolf-wu.github.io/cu-world-map/) 由 GitHub Pages 托管。提交到 main 后，GitHub Actions 并行检查原生 Rust 和网页；网页检查与发布共用同一次 release wasm 编译。通过检查后自动部署。
 
 ## 许可
 

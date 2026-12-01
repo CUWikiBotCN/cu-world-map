@@ -12,7 +12,14 @@ const release = process.argv.includes('--release')
 const profile = release ? 'release' : 'debug'
 const wasmPath = join(root, 'target', 'wasm32-unknown-unknown', profile, 'cu_world_map_web.wasm')
 
-const cargoArgs = ['build', '-p', 'cu-world-map-web', '--target', 'wasm32-unknown-unknown']
+const cargoArgs = [
+  'build',
+  '--locked',
+  '-p',
+  'cu-world-map-web',
+  '--target',
+  'wasm32-unknown-unknown',
+]
 if (release) cargoArgs.push('--release')
 run('cargo', cargoArgs)
 
