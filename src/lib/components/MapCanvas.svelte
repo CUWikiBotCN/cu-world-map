@@ -11,6 +11,7 @@ import {
   updateViewSettings,
   viewSettings,
 } from '../stores/view-settings.svelte'
+import { zh } from '../strings/zh'
 import DisplayPanel from './DisplayPanel.svelte'
 import Inspector from './Inspector.svelte'
 import ZoomControls from './ZoomControls.svelte'
@@ -78,7 +79,7 @@ async function start(parts: SceneParts, isCancelled: () => boolean) {
   const element = canvas
   const host = element?.parentElement
   if (!element || !host) {
-    viewerError = '地图画布没有挂载'
+    viewerError = zh.errors.canvasNotMounted
     onStarted()
     return
   }
@@ -309,7 +310,7 @@ async function savePng() {
     const blob = await new Promise<Blob>((resolve, reject) => {
       canvas?.toBlob((value) => {
         if (value) resolve(value)
-        else reject(new Error('浏览器没有返回 PNG'))
+        else reject(new Error(zh.errors.missingPng))
       }, 'image/png')
     })
     const url = URL.createObjectURL(blob)
@@ -330,7 +331,7 @@ function errorText(cause: unknown): string {
 }
 
 function layerKind(s: ExportSummary): string {
-  return s.layer.override && s.layer.override !== 'None' ? s.layer.override : '标准地层'
+  return s.layer.override && s.layer.override !== 'None' ? s.layer.override : zh.map.standardLayer
 }
 </script>
 
@@ -340,7 +341,7 @@ function layerKind(s: ExportSummary): string {
       bind:this={canvas}
       use:mapInput
       class:dragging
-      aria-label="地层地图，可拖动平移和缩放"
+      aria-label={zh.map.canvasLabel}
       onpointerdown={onPointerDown}
       onpointermove={onPointerMove}
       onpointerup={onPointerUp}
@@ -349,7 +350,7 @@ function layerKind(s: ExportSummary): string {
     ></canvas>
     <div class="map-topbar">
       <div class="map-heading">
-        <span class="eyebrow">第 {summary.layer.index} 层 · {layerKind(summary)}</span>
+        <span class="eyebrow">{zh.map.layerPrefix} {summary.layer.index} {zh.map.layerSuffix} · {layerKind(summary)}</span>
         <strong>{summary.layer.title}</strong>
       </div>
       <ZoomControls
@@ -361,32 +362,32 @@ function layerKind(s: ExportSummary): string {
         onPick={onPick}
       />
     </div>
-    <div class="map-tools" aria-label="地图显示选项">
-      <span>图层</span>
+    <div class="map-tools" aria-label={zh.map.toolsLabel}>
+      <span>{zh.map.layers}</span>
       <button
         type="button"
         class:off={!viewSettings.backgroundWalls}
         aria-pressed={viewSettings.backgroundWalls}
-        onclick={toggleBackgrounds}>背景</button
+        onclick={toggleBackgrounds}>{zh.map.background}</button
       >
       <button
         type="button"
         class:off={!viewSettings.liquids.enabled}
         aria-pressed={viewSettings.liquids.enabled}
-        onclick={toggleLiquids}>液体</button
+        onclick={toggleLiquids}>{zh.map.liquids}</button
       >
       <span class="divider"></span>
       <button
         type="button"
         class:on={panel === 'display'}
         aria-pressed={panel === 'display'}
-        onclick={() => (panel = panel === 'display' ? null : 'display')}>显示</button
+        onclick={() => (panel = panel === 'display' ? null : 'display')}>{zh.display.title}</button
       >
       <button
         type="button"
         class:on={panel === 'inspector'}
         aria-pressed={panel === 'inspector'}
-        onclick={() => (panel = panel === 'inspector' ? null : 'inspector')}>检查</button
+        onclick={() => (panel = panel === 'inspector' ? null : 'inspector')}>{zh.inspector.title}</button
       >
       <span class="divider"></span>
       {#if stats?.lighting_available}
@@ -394,27 +395,27 @@ function layerKind(s: ExportSummary): string {
           type="button"
           class:on={viewSettings.ambientBoost >= FULLBRIGHT_AMBIENT_BOOST}
           aria-pressed={viewSettings.ambientBoost >= FULLBRIGHT_AMBIENT_BOOST}
-          title={`游戏 fullbright：环境光 +${FULLBRIGHT_AMBIENT_BOOST}，点光源保留`}
-          onclick={toggleFullbright}>提亮</button
+          title={`${zh.map.fullbright.beforeBoost}${FULLBRIGHT_AMBIENT_BOOST}${zh.map.fullbright.afterBoost}`}
+          onclick={toggleFullbright}>{zh.map.fullbright.label}</button
         >
       {/if}
-      <button type="button" onclick={savePng}>存图</button>
+      <button type="button" onclick={savePng}>{zh.map.savePng}</button>
     </div>
     <div class="map-hud">
       {#if stats}
-        <span>{stats.visible_chunks}/{stats.chunk_total} 区块</span>
-        <span>{stats.pixels_per_unit.toFixed(2)} px/格</span>
-        <span>{formatCount(stats.scene.block_instances)} 物块</span>
+        <span>{stats.visible_chunks}/{stats.chunk_total} {zh.summary.fields.chunks}</span>
+        <span>{stats.pixels_per_unit.toFixed(2)} px/{zh.map.tileUnit}</span>
+        <span>{formatCount(stats.scene.block_instances)} {zh.map.blockUnit}</span>
         <span>wasm {formatBytes(stats.wasm_memory_bytes)}</span>
         {#if stats.lighting_available}
-          <span>{viewSettings.lighting === 'game' ? '光照' : '无光照'}</span>
+          <span>{viewSettings.lighting === 'game' ? zh.map.lighting : zh.map.unlit}</span>
         {/if}
       {:else}
-        <span>准备地图…</span>
+        <span>{zh.map.preparing}</span>
       {/if}
     </div>
     {#if !ready && !displayError}
-      <div class="map-overlay">正在准备地图…</div>
+      <div class="map-overlay">{zh.map.preparingOverlay}</div>
     {/if}
     {#if displayError}
       <div class="map-overlay error">{displayError}</div>
@@ -425,9 +426,7 @@ function layerKind(s: ExportSummary): string {
       <Inspector {summary} {stats} {selection} onClose={() => (panel = null)} />
     {/if}
   </div>
-  <p class="map-hint">
-    拖动平移，滚轮或双击缩放。换文件可直接把 .cuwe.zip 拖进窗口；文件只在本地读取，不会上传。
-  </p>
+  <p class="map-hint">{zh.map.hint}</p>
 </section>
 
 <style>

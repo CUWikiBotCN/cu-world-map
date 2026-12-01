@@ -1,6 +1,7 @@
 <script lang="ts">
 import type { ExportSummary } from '../../types'
 import { formatBytes, formatCount, formatTimestamp } from '../format'
+import { zh } from '../strings/zh'
 
 let {
   summary,
@@ -14,24 +15,24 @@ let {
 
 function statsRows(s: ExportSummary) {
   return [
-    { label: '非空物块', value: formatCount(s.counts.solid_blocks) },
-    { label: '液体格', value: formatCount(s.counts.liquid_cells) },
-    { label: '对象', value: formatCount(s.counts.objects) },
-    { label: '精灵', value: formatCount(s.counts.sprites) },
-    { label: '物块种类', value: formatCount(s.counts.palette_tiles) },
-    { label: '材质', value: formatCount(s.counts.materials) },
-    { label: '其他 Tilemap', value: formatCount(s.counts.tilemaps) },
-    { label: '区块', value: `${s.size.chunk_width} × ${s.size.chunk_height}` },
+    { label: zh.summary.counts.solidBlocks, value: formatCount(s.counts.solid_blocks) },
+    { label: zh.summary.counts.liquidCells, value: formatCount(s.counts.liquid_cells) },
+    { label: zh.summary.counts.objects, value: formatCount(s.counts.objects) },
+    { label: zh.summary.counts.sprites, value: formatCount(s.counts.sprites) },
+    { label: zh.summary.counts.paletteTiles, value: formatCount(s.counts.palette_tiles) },
+    { label: zh.summary.counts.materials, value: formatCount(s.counts.materials) },
+    { label: zh.summary.counts.otherTilemaps, value: formatCount(s.counts.tilemaps) },
+    { label: zh.summary.fields.chunks, value: `${s.size.chunk_width} × ${s.size.chunk_height}` },
   ]
 }
 
 function renderFlags(s: ExportSummary) {
   return [
-    { label: '光照衰减表', on: s.render.falloff_lookup },
-    { label: '后处理配置', on: s.render.post_processing },
-    { label: '视图设置', on: s.render.view },
-    { label: '屏幕滤镜', on: s.render.screen_passes },
-    { label: '额外精灵', on: s.render.extra_sprites },
+    { label: zh.summary.flags.falloffLookup, on: s.render.falloff_lookup },
+    { label: zh.summary.flags.postProcessing, on: s.render.post_processing },
+    { label: zh.summary.flags.view, on: s.render.view },
+    { label: zh.summary.flags.screenPasses, on: s.render.screen_passes },
+    { label: zh.summary.flags.extraSprites, on: s.render.extra_sprites },
   ]
 }
 
@@ -42,25 +43,25 @@ function cameraLabel(s: ExportSummary): string {
 }
 
 function layerKind(s: ExportSummary): string {
-  return s.layer.override && s.layer.override !== 'None' ? s.layer.override : '标准地层'
+  return s.layer.override && s.layer.override !== 'None' ? s.layer.override : zh.map.standardLayer
 }
 </script>
 
 <details class="summary-panel">
-  <summary>导出信息与统计</summary>
+  <summary>{zh.summary.title}</summary>
   <div class="summary-body">
     <div class="result-head">
       <div>
-        <p class="eyebrow">第 {summary.layer.index} 层 · {layerKind(summary)}</p>
+        <p class="eyebrow">{zh.map.layerPrefix} {summary.layer.index} {zh.map.layerSuffix} · {layerKind(summary)}</p>
         <h2>{summary.layer.title}</h2>
       </div>
       <span class="badge" class:good={summary.render.has_render} class:bad={!summary.render.has_render}>
-        {summary.render.has_render ? '渲染参数已导出' : '缺少渲染参数'}
+        {summary.render.has_render ? zh.summary.renderPresent : zh.summary.renderMissing}
       </span>
     </div>
 
     <p class="meta">
-      {fileName} · {formatBytes(fileSize)} · 解压后 {formatBytes(summary.files.uncompressed_bytes)}
+      {fileName} · {formatBytes(fileSize)} · {zh.summary.uncompressed} {formatBytes(summary.files.uncompressed_bytes)}
     </p>
 
     <div class="stats">
@@ -74,36 +75,39 @@ function layerKind(s: ExportSummary): string {
 
     <div class="columns">
       <section class="panel">
-        <h3>导出信息</h3>
+        <h3>{zh.summary.exportInfo}</h3>
         <dl>
-          <dt>地图</dt>
-          <dd>{summary.size.width} × {summary.size.height} 格</dd>
-          <dt>区块</dt>
+          <dt>{zh.summary.fields.map}</dt>
+          <dd>{summary.size.width} × {summary.size.height} {zh.map.tileUnit}</dd>
+          <dt>{zh.summary.fields.chunks}</dt>
           <dd>
-            {summary.size.chunk_width} × {summary.size.chunk_height}，每块 {summary.size.chunk_size} 格
+            {summary.size.chunk_width} × {summary.size.chunk_height}{zh.summary.chunkSizePrefix}
+            {summary.size.chunk_size} {zh.map.tileUnit}
           </dd>
-          <dt>导出器</dt>
+          <dt>{zh.summary.fields.exporter}</dt>
           <dd>{summary.exporter.name} {summary.exporter.version}</dd>
-          <dt>游戏</dt>
+          <dt>{zh.summary.fields.game}</dt>
           <dd>{summary.game.product} {summary.game.version}</dd>
-          <dt>Unity</dt>
+          <dt>{zh.summary.fields.unity}</dt>
           <dd>{summary.game.unity}</dd>
-          <dt>导出时间</dt>
+          <dt>{zh.summary.fields.exportedAt}</dt>
           <dd>{formatTimestamp(summary.created_utc)}</dd>
-          <dt>相机</dt>
+          <dt>{zh.summary.fields.camera}</dt>
           <dd>{cameraLabel(summary)}</dd>
-          <dt>格式</dt>
+          <dt>{zh.summary.fields.format}</dt>
           <dd>{summary.format} v{summary.schema_version}</dd>
         </dl>
       </section>
 
       <section class="panel">
-        <h3>渲染数据</h3>
+        <h3>{zh.summary.renderData}</h3>
         <ul class="flags">
           {#each renderFlags(summary) as flag (flag.label)}
             <li>
               <span>{flag.label}</span>
-              <span class:yes={flag.on} class:no={!flag.on}>{flag.on ? '有' : '无'}</span>
+              <span class:yes={flag.on} class:no={!flag.on}>
+                {flag.on ? zh.summary.present : zh.summary.absent}
+              </span>
             </li>
           {/each}
         </ul>
@@ -119,7 +123,7 @@ function layerKind(s: ExportSummary): string {
 
     {#if summary.warnings.length}
       <details class="warnings">
-        <summary>{summary.warnings.length} 条导出警告</summary>
+        <summary>{summary.warnings.length} {zh.summary.warningCountSuffix}</summary>
         <ul>
           {#each summary.warnings as warning}
             <li>{warning}</li>

@@ -9,6 +9,7 @@ import {
   updateViewSettings,
   viewSettings,
 } from '../stores/view-settings.svelte'
+import { zh } from '../strings/zh'
 
 let { stats, onClose }: { stats: ViewerStats; onClose: () => void } = $props()
 
@@ -22,21 +23,7 @@ function selectPreset(key: PresetKey | 'custom' | undefined) {
   if (key && key !== 'custom') applyPreset(key)
 }
 
-const GROUPS = [
-  { id: 'players', label: '玩家' },
-  { id: 'creatures', label: '生物' },
-  { id: 'items', label: '物品' },
-  { id: 'containers', label: '箱子与容器' },
-  { id: 'facilities', label: '设施' },
-  { id: 'dangers', label: '陷阱与危险' },
-  { id: 'plants', label: '植物' },
-  { id: 'crystals', label: '晶体与矿物' },
-  { id: 'corpses', label: '尸体' },
-  { id: 'traders', label: '商人' },
-  { id: 'notes', label: '笔记与文字' },
-  { id: 'scenery', label: '场景装饰' },
-  { id: 'other', label: '其他' },
-] as const
+const GROUPS = Object.entries(zh.display.groups)
 
 let query = $state('')
 
@@ -49,35 +36,40 @@ function groupTypes(id: string) {
 
 let filteredGroups = $derived.by(() => {
   const needle = query.trim().toLowerCase()
-  return GROUPS.map((group) => {
-    const types = groupTypes(group.id)
+  return GROUPS.map(([id, label]) => {
+    const types = groupTypes(id)
     const match =
       needle.length === 0 ||
-      group.label.toLowerCase().includes(needle) ||
+      label.toLowerCase().includes(needle) ||
       types.some((type) => type.name.toLowerCase().includes(needle))
-    return { ...group, types, count: stats.scene.group_counts[group.id] ?? 0, match }
+    return { id, label, types, count: stats.scene.group_counts[id] ?? 0, match }
   }).filter((group) => group.match)
 })
 
 let specialRows = $derived.by(() => {
   const needle = query.trim().toLowerCase()
   const rows = [
-    { id: 'terrain', label: '地形', count: stats.scene.block_instances, on: viewSettings.terrain },
+    {
+      id: 'terrain',
+      label: zh.display.special.terrain,
+      count: stats.scene.block_instances,
+      on: viewSettings.terrain,
+    },
     {
       id: 'background',
-      label: '背景墙',
+      label: zh.display.special.backgroundWalls,
       count: stats.scene.background_instances,
       on: viewSettings.backgroundWalls,
     },
     {
       id: 'liquids',
-      label: '液体',
+      label: zh.map.liquids,
       count: stats.scene.liquid_instances,
       on: viewSettings.liquids.enabled,
     },
     {
       id: 'lights',
-      label: '光源',
+      label: zh.display.special.lights,
       count: stats.scene.lights + stats.scene.volume_lights,
       on: viewSettings.lights,
     },
@@ -160,26 +152,26 @@ function parseColor(value: string): [number, number, number] {
 }
 </script>
 
-<aside class="display-panel" aria-label="显示面板">
+<aside class="display-panel" aria-label={zh.display.panelLabel}>
   <header>
-    <strong>显示</strong>
-    <button type="button" class="close" aria-label="收起显示面板" onclick={onClose}>×</button>
+    <strong>{zh.display.title}</strong>
+    <button type="button" class="close" aria-label={zh.display.closeLabel} onclick={onClose}>×</button>
   </header>
 
   <div class="preset-row">
-    <select aria-label="显示预设" bind:value={getPresetSelection, selectPreset}>
+    <select aria-label={zh.display.preset.label} bind:value={getPresetSelection, selectPreset}>
       {#if presetState.custom}
         <option value="custom" disabled>
           {presetState.activePreset
-            ? `自定义（基于 ${PRESET_LABELS[presetState.activePreset]}）`
-            : '自定义'}
+            ? `${zh.display.preset.custom}${zh.display.preset.basedOnPrefix} ${PRESET_LABELS[presetState.activePreset]}${zh.display.preset.basedOnSuffix}`
+            : zh.display.preset.custom}
         </option>
       {/if}
       {#each presetOptions as [key, label] (key)}
         <option value={key}>{label}</option>
       {/each}
     </select>
-    <button type="button" onclick={resetViewSettings}>恢复默认</button>
+    <button type="button" onclick={resetViewSettings}>{zh.display.preset.reset}</button>
   </div>
 
   <div class="special">
@@ -199,14 +191,14 @@ function parseColor(value: string): [number, number, number] {
   <input
     class="search"
     type="search"
-    placeholder="搜索分组或类型…"
-    aria-label="搜索分组或类型"
+    placeholder={zh.display.searchPlaceholder}
+    aria-label={zh.display.searchLabel}
     bind:value={query}
   />
 
   <div class="bulk">
-    <button type="button" onclick={() => setAll(true)}>全部显示</button>
-    <button type="button" onclick={() => setAll(false)}>全部隐藏</button>
+    <button type="button" onclick={() => setAll(true)}>{zh.display.showAll}</button>
+    <button type="button" onclick={() => setAll(false)}>{zh.display.hideAll}</button>
   </div>
 
   <div class="groups">
@@ -217,7 +209,7 @@ function parseColor(value: string): [number, number, number] {
             type="checkbox"
             checked={groupOn(group.id)}
             use:indeterminate={groupPartial(group.id)}
-            aria-label={`显示${group.label}`}
+            aria-label={`${zh.display.showGroupPrefix}${group.label}`}
             onclick={(event) => event.stopPropagation()}
             onchange={(event) => toggleGroup(group.id, event.currentTarget.checked)}
           />
@@ -243,10 +235,10 @@ function parseColor(value: string): [number, number, number] {
     {/each}
 
     <details class="advanced">
-      <summary>高级</summary>
+      <summary>{zh.display.advanced.title}</summary>
       <div class="advanced-body">
         <label class="field">
-          <span>暗部提亮</span>
+          <span>{zh.display.advanced.ambientBoost}</span>
           <input
             type="range"
             min="0"
@@ -260,11 +252,11 @@ function parseColor(value: string): [number, number, number] {
               })}
           />
           <small>{Math.round(viewSettings.ambientBoost * 100)}%</small>
-          <em>fullbright 70%</em>
+          <em>{zh.display.advanced.fullbrightHint}</em>
         </label>
 
         <label class="field">
-          <span>光源强度</span>
+          <span>{zh.display.advanced.lightIntensity}</span>
           <input
             type="range"
             min="0"
@@ -279,7 +271,7 @@ function parseColor(value: string): [number, number, number] {
           <small>{Math.round(viewSettings.lightIntensity * 100)}%</small>
         </label>
 
-        <div class="group-title">后处理</div>
+        <div class="group-title">{zh.display.advanced.postProcessing}</div>
         <label class="check">
           <input
             type="checkbox"
@@ -289,7 +281,7 @@ function parseColor(value: string): [number, number, number] {
                 settings.post.enabled = event.currentTarget.checked
               })}
           />
-          后处理
+          {zh.display.advanced.postProcessing}
         </label>
         <label class="check indent">
           <input
@@ -301,7 +293,7 @@ function parseColor(value: string): [number, number, number] {
                 settings.post.colorGrading = event.currentTarget.checked
               })}
           />
-          调色
+          {zh.display.advanced.colorGrading}
         </label>
         <label class="check indent">
           <input
@@ -313,10 +305,10 @@ function parseColor(value: string): [number, number, number] {
                 settings.post.bloom = event.currentTarget.checked
               })}
           />
-          泛光
+          {zh.display.advanced.bloom}
         </label>
         <label class="field indent">
-          <span>泛光强度</span>
+          <span>{zh.display.advanced.bloomIntensity}</span>
           <input
             type="range"
             min="0"
@@ -341,10 +333,10 @@ function parseColor(value: string): [number, number, number] {
                 settings.post.posterize = event.currentTarget.checked
               })}
           />
-          色阶
+          {zh.display.advanced.posterize}
         </label>
         <label class="field indent">
-          <span>色阶级数</span>
+          <span>{zh.display.advanced.posterizeSteps}</span>
           <input
             type="number"
             min="2"
@@ -370,10 +362,10 @@ function parseColor(value: string): [number, number, number] {
                 settings.post.brightness = event.currentTarget.checked ? 0.5 : null
               })}
           />
-          覆盖亮度
+          {zh.display.advanced.overrideBrightness}
         </label>
         <label class="field indent">
-          <span>亮度</span>
+          <span>{zh.display.advanced.brightness}</span>
           <input
             type="range"
             min="0"
@@ -389,9 +381,9 @@ function parseColor(value: string): [number, number, number] {
           <small>{Math.round((viewSettings.post.brightness ?? 0.5) * 100)}%</small>
         </label>
 
-        <div class="group-title">液体</div>
+        <div class="group-title">{zh.map.liquids}</div>
         <label class="field">
-          <span>液体着色</span>
+          <span>{zh.display.advanced.liquidShading}</span>
           <select
             value={viewSettings.liquids.shading}
             onchange={(event) =>
@@ -399,12 +391,12 @@ function parseColor(value: string): [number, number, number] {
                 settings.liquids.shading = event.currentTarget.value as 'game' | 'flat'
               })}
           >
-            <option value="game">游戏着色器</option>
-            <option value="flat">纯色</option>
+            <option value="game">{zh.display.advanced.gameShading}</option>
+            <option value="flat">{zh.display.advanced.flatShading}</option>
           </select>
         </label>
 
-        <div class="group-title">背景与缩放</div>
+        <div class="group-title">{zh.display.advanced.backgroundAndZoom}</div>
         <label class="check">
           <input
             type="checkbox"
@@ -414,10 +406,10 @@ function parseColor(value: string): [number, number, number] {
                 settings.background.followExport = event.currentTarget.checked
               })}
           />
-          背景色跟随导出
+          {zh.display.advanced.followExport}
         </label>
         <label class="field">
-          <span>自定义背景</span>
+          <span>{zh.display.advanced.customBackground}</span>
           <input
             type="color"
             value={hexColor(viewSettings.background.color)}
@@ -429,7 +421,7 @@ function parseColor(value: string): [number, number, number] {
           />
         </label>
         <label class="field">
-          <span>缩小时</span>
+          <span>{zh.display.advanced.minification}</span>
           <select
             value={viewSettings.minification}
             onchange={(event) =>
@@ -437,8 +429,8 @@ function parseColor(value: string): [number, number, number] {
                 settings.minification = event.currentTarget.value as 'smooth' | 'pixel'
               })}
           >
-            <option value="smooth">平滑</option>
-            <option value="pixel">像素</option>
+            <option value="smooth">{zh.display.advanced.smooth}</option>
+            <option value="pixel">{zh.display.advanced.pixel}</option>
           </select>
         </label>
       </div>

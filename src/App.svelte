@@ -9,6 +9,7 @@ import TopBar from './lib/components/TopBar.svelte'
 import { dropFiles } from './lib/drop-files'
 import { loadExport } from './lib/export'
 import type { SceneParts } from './lib/scene-wire'
+import { zh } from './lib/strings/zh'
 import { detectWebgpu, type WebgpuStatus } from './lib/webgpu'
 import type { ExportSummary } from './types'
 
@@ -45,7 +46,7 @@ function onInput(event: Event) {
 async function handleFile(file: File | undefined) {
   if (!file || busy) return
   if (!file.name.toLowerCase().endsWith('.zip')) {
-    error = '请选择 CuWorldExport 导出的 .cuwe.zip 文件'
+    error = zh.errors.exportFileRequired
     return
   }
 
@@ -68,7 +69,7 @@ async function handleFile(file: File | undefined) {
       },
     })
     if (next === null || webgpu === 'missing') {
-      mapError = '当前浏览器没有可用的 WebGPU'
+      mapError = zh.errors.webgpuUnavailable
       return
     }
     viewerStartedAt = startedAt
@@ -132,7 +133,7 @@ function errorText(cause: unknown): string {
     bind:this={fileInput}
     type="file"
     accept=".zip,application/zip"
-    aria-label="选择导出包"
+    aria-label={zh.open.inputLabel}
     onchange={onInput}
   />
 

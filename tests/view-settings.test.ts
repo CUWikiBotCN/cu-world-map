@@ -310,8 +310,8 @@ describe('view settings store', () => {
   })
 
   it.each([
-    ['legacy', {}, null, false],
-    ['invalid', { presetKey: 'constructor', custom: 'true' }, null, false],
+    ['legacy custom', {}, null, true],
+    ['invalid', { presetKey: 'constructor', custom: 'true' }, null, true],
     ['custom without a base', { presetKey: null, custom: true }, null, true],
     ['selected preset', { presetKey: 'unlit', custom: false }, 'unlit', false],
   ] as const)('loads %s preset metadata', async (_, metadata, activePreset, custom) => {
@@ -319,5 +319,38 @@ describe('view settings store', () => {
     const { presetState, viewSettings } = await reloadStore()
     expect(presetState).toEqual({ activePreset, custom })
     expect(viewSettings.terrain).toBe(false)
+  })
+
+  it('keeps the game preset for legacy defaults with non-preset preferences', async () => {
+    const settings = {
+      ...SHARED_DEFAULTS,
+      objectSource: 'local',
+      hostSyncedOverlay: true,
+      syncOverlay: true,
+      showPlayerNames: false,
+    }
+    stubStorage({ version: 1, settings })
+
+    const { presetState, viewSettings } = await reloadStore()
+
+    expect(presetState).toEqual({ activePreset: 'game', custom: false })
+    expect(viewSettings).toEqual(settings)
+  })
+
+  it('infers a custom preset from a nested legacy override', async () => {
+    stubStorage({ version: 1, settings: { post: { bloom: false } } })
+
+    const { presetState, viewSettings } = await reloadStore()
+
+    expect(presetState).toEqual({ activePreset: null, custom: true })
+    expect(viewSettings.post.bloom).toBe(false)
+  })
+
+  it('preserves the explicit custom flag even when legacy settings match game defaults', async () => {
+    stubStorage({ version: 1, custom: true, settings: SHARED_DEFAULTS })
+
+    const { presetState } = await reloadStore()
+
+    expect(presetState).toEqual({ activePreset: null, custom: true })
   })
 })

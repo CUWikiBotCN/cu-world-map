@@ -1,4 +1,6 @@
 <script lang="ts">
+import { zh } from '../strings/zh'
+
 let {
   busy,
   fileName,
@@ -25,13 +27,13 @@ function onKeydown(event: KeyboardEvent) {
   class:busy
   role="button"
   tabindex="0"
-  aria-label="选择 CuWorldExport 导出包"
+  aria-label={zh.open.pickerLabel}
   onclick={onPick}
   onkeydown={onKeydown}
 >
   <span class="drop-icon" aria-hidden="true">{busy ? '◌' : '⇩'}</span>
-  <strong>{busy ? '正在读取导出包…' : '把 .cuwe.zip 拖到这里'}</strong>
-  <span class="drop-hint">或点击选择文件。文件只在浏览器里读取，不会上传。</span>
+  <strong>{busy ? zh.open.reading : zh.open.dropPrompt}</strong>
+  <span class="drop-hint">{zh.open.pickerHint}</span>
   {#if fileName}
     <small>{fileName}</small>
   {/if}

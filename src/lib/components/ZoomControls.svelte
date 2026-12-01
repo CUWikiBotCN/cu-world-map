@@ -1,4 +1,6 @@
 <script lang="ts">
+import { zh } from '../strings/zh'
+
 let {
   lightingAvailable,
   lighting,
@@ -17,14 +19,14 @@ let {
 </script>
 
 <div class="map-actions">
-  <button type="button" onclick={onFocus}>回到相机</button>
-  <button type="button" onclick={onFit}>整层</button>
+  <button type="button" onclick={onFocus}>{zh.zoom.focusCamera}</button>
+  <button type="button" onclick={onFit}>{zh.zoom.fitLayer}</button>
   {#if lightingAvailable}
     <button type="button" onclick={onToggleLighting}>
-      {lighting === 'game' ? '无光照' : '光照'}
+      {lighting === 'game' ? zh.map.unlit : zh.map.lighting}
     </button>
   {/if}
-  <button type="button" onclick={onPick}>换文件</button>
+  <button type="button" onclick={onPick}>{zh.zoom.pickFile}</button>
 </div>
 
 <style>

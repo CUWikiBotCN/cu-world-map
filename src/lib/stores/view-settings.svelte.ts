@@ -10,17 +10,13 @@ import type { PostSettings } from '../generated/PostSettings'
 import type { ViewSettings } from '../generated/ViewSettings'
 import type { WallholeMode } from '../generated/WallholeMode'
 import type { WwmrMode } from '../generated/WwmrMode'
+import { zh } from '../strings/zh'
 
 const SETTINGS_STORAGE_KEY = 'cu-world-map:view-settings:v1'
 const STORAGE_VERSION = 1
 export const FULLBRIGHT_AMBIENT_BOOST = 0.7
 
-export const PRESET_LABELS = {
-  game: '游戏画面',
-  unlit: '全亮地图',
-  dark: '看清暗处',
-  terrain: '只看地形与结构',
-} as const
+export const PRESET_LABELS = zh.presets
 
 export type PresetKey = keyof typeof PRESET_LABELS
 
@@ -210,6 +206,33 @@ function sanitizeViewSettings(value: unknown, base: ViewSettings): ViewSettings 
   }
 }
 
+function sameSetting(actual: unknown, expected: unknown): boolean {
+  if (actual === expected) return true
+  if (Array.isArray(actual) && Array.isArray(expected)) {
+    return actual.length === expected.length && actual.every((value, i) => value === expected[i])
+  }
+  if (!isRecord(actual) || !isRecord(expected)) return false
+  const entries = Object.entries(expected)
+  return (
+    Object.keys(actual).length === entries.length &&
+    entries.every(([key, value]) => Object.hasOwn(actual, key) && sameSetting(actual[key], value))
+  )
+}
+
+function matchesGamePreset(settings: ViewSettings, game: ViewSettings): boolean {
+  return (Object.keys(game) as (keyof ViewSettings)[]).every((key) => {
+    switch (key) {
+      case 'objectSource':
+      case 'hostSyncedOverlay':
+      case 'syncOverlay':
+      case 'showPlayerNames':
+        return true
+      default:
+        return sameSetting(settings[key], game[key])
+    }
+  })
+}
+
 function readStoredViewSettings(): PresetState & { settings: ViewSettings } {
   const defaults = { settings: defaultViewSettings(), activePreset: null, custom: false }
   let raw: string | null
@@ -229,12 +252,15 @@ function readStoredViewSettings(): PresetState & { settings: ViewSettings } {
     const parsed: unknown = JSON.parse(raw)
     if (!isRecord(parsed) || parsed.version !== STORAGE_VERSION) return defaults
     const key = parsed.presetKey
-    return {
-      settings: sanitizeViewSettings(parsed.settings, defaults.settings),
-      activePreset:
-        typeof key === 'string' && Object.hasOwn(PRESET_LABELS, key) ? (key as PresetKey) : null,
-      custom: parsed.custom === true,
+    const settings = sanitizeViewSettings(parsed.settings, defaults.settings)
+    const custom = parsed.custom === true
+    if (typeof key === 'string' && Object.hasOwn(PRESET_LABELS, key)) {
+      return { settings, activePreset: key as PresetKey, custom }
     }
+    if (custom || !matchesGamePreset(settings, defaults.settings)) {
+      return { settings, activePreset: null, custom: true }
+    }
+    return { settings, activePreset: 'game', custom: false }
   } catch {
     return defaults
   }

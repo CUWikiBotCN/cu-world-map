@@ -1,8 +1,12 @@
+<script lang="ts">
+import { zh } from '../strings/zh'
+</script>
+
 <div class="drop-overlay" aria-hidden="true">
   <div class="drop-overlay-card">
     <span class="drop-icon">⇩</span>
-    <strong>松开以打开压缩包</strong>
-    <span>会替换当前地图，文件只在本地读取</span>
+    <strong>{zh.open.overlayTitle}</strong>
+    <span>{zh.open.overlayHint}</span>
   </div>
 </div>
 

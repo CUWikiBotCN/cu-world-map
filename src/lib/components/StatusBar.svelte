@@ -1,4 +1,5 @@
 <script lang="ts">
+import { zh } from '../strings/zh'
 import type { WebgpuStatus } from '../webgpu'
 
 let { webgpu }: { webgpu: WebgpuStatus } = $props()
@@ -6,17 +7,13 @@ let { webgpu }: { webgpu: WebgpuStatus } = $props()
 
 <footer>
   <span>
-    非官方工具 · AGPL-3.0-or-later ·
+    {zh.status.notice}
     <a href="https://github.com/Werewolf-Wu/cu-world-map" target="_blank" rel="noreferrer">
-      源码与许可证
+      {zh.status.sourceAndLicense}
     </a>
   </span>
   <span class="gpu" class:on={webgpu === 'available'} class:off={webgpu === 'missing'}>
-    {webgpu === 'checking'
-      ? '检查 WebGPU…'
-      : webgpu === 'available'
-        ? 'WebGPU 可用'
-        : 'WebGPU 不可用'}
+    {zh.status.webgpu[webgpu]}
   </span>
 </footer>
 

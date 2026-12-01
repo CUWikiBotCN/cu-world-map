@@ -1,9 +1,13 @@
+<script lang="ts">
+import { zh } from '../strings/zh'
+</script>
+
 <header class="top">
   <div class="brand">
     <span class="mark" aria-hidden="true">▦</span>
     <div>
-      <h1>CU 地层地图</h1>
-      <p>在浏览器里打开 CuWorldExport 导出的地层包</p>
+      <h1>{zh.app.title}</h1>
+      <p>{zh.app.description}</p>
     </div>
   </div>
   <a
@@ -12,7 +16,7 @@
     target="_blank"
     rel="noreferrer"
   >
-    源码
+    {zh.app.source}
   </a>
 </header>
 
