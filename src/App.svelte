@@ -159,10 +159,26 @@ function errorText(cause: unknown): string {
   if (cause instanceof Error) return cause.message
   return String(cause)
 }
+function onOpenShortcut(event: KeyboardEvent) {
+  if (
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    event.altKey ||
+    event.shiftKey ||
+    !(event.ctrlKey || event.metaKey) ||
+    event.key.toLowerCase() !== 'o' ||
+    document.querySelector('dialog[open]')
+  )
+    return
+  event.preventDefault()
+  if (!event.repeat) openPicker()
+}
 </script>
 
+<svelte:window onkeydown={onOpenShortcut} />
+
 <main
-  class:map-mode={summary !== null}
   use:dropFiles={{
     onFile: handleFile,
     onActive: (active) => {
@@ -187,16 +203,16 @@ function errorText(cause: unknown): string {
       onCancelRebuild={cancelRebuild}
     />
   {:else}
-    <TopBar />
-    <OpenDialog {busy} {fileName} {dropActive} onPick={openPicker} />
+    <TopBar {busy} onPick={openPicker} />
+    <OpenDialog {busy} {fileName} {error} {webgpu} />
   {/if}
 
-  {#if error}
-    <p class="error" class:floating={summary !== null} role="alert">{error}</p>
+  {#if error && summary}
+    <p class="error floating" role="alert">{error}</p>
   {/if}
 
   <input
-    class="sr-only"
+    hidden
     bind:this={fileInput}
     type="file"
     accept=".zip,application/zip"
@@ -215,15 +231,9 @@ function errorText(cause: unknown): string {
 
 <style>
   main {
-    width: min(1080px, calc(100% - 2rem));
-    margin: 0 auto;
-    padding: 2rem 0 3rem;
-  }
-
-  /* The map is position: fixed and owns its own top bar and status strip. */
-  main.map-mode {
-    width: auto;
-    padding: 0;
+    position: fixed;
+    inset: 0;
+    background: var(--bg);
   }
 
   .error {
@@ -248,22 +258,4 @@ function errorText(cause: unknown): string {
     background: rgb(20 10 12 / 94%);
   }
 
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
-  }
-
-  @media (max-width: 760px) {
-    main {
-      width: min(100% - 1.2rem, 1080px);
-      padding-top: 1.2rem;
-    }
-  }
 </style>

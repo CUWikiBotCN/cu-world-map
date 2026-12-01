@@ -1,91 +1,49 @@
 <script lang="ts">
 import { zh } from '../strings/zh'
+import type { WebgpuStatus } from '../webgpu'
 
 let {
   busy,
   fileName,
-  dropActive,
-  onPick,
-}: {
-  busy: boolean
-  fileName: string
-  dropActive: boolean
-  onPick: () => void
-} = $props()
-
-function onKeydown(event: KeyboardEvent) {
-  if (event.key === 'Enter' || event.key === ' ') {
-    event.preventDefault()
-    onPick()
-  }
-}
+  error,
+  webgpu,
+}: { busy: boolean; fileName: string; error: string; webgpu: WebgpuStatus } = $props()
 </script>
 
-<div
-  class="dropzone"
-  class:dragging={dropActive}
-  class:busy
-  role="button"
-  tabindex="0"
-  aria-label={zh.open.pickerLabel}
-  onclick={onPick}
-  onkeydown={onKeydown}
->
-  <span class="drop-icon" aria-hidden="true">{busy ? '◌' : '⇩'}</span>
-  <strong>{busy ? zh.open.reading : zh.open.dropPrompt}</strong>
-  <span class="drop-hint">{zh.open.pickerHint}</span>
-  {#if fileName}
-    <small>{fileName}</small>
+<section class="empty-map" aria-label={zh.app.title}>
+  {#if error}
+    <div role="alert"><strong>{zh.open.failed}</strong><p>{error}</p></div>
+  {:else if busy}
+    <div role="status"><strong>{zh.open.reading}</strong><p>{fileName}</p></div>
+  {:else}
+    <div><strong>{zh.open.dropPrompt}</strong><p>{zh.open.pickerHint}</p></div>
   {/if}
-</div>
+  {#if webgpu === 'missing'}<p class="warning">{zh.errors.webgpuUnavailable}</p>{/if}
+</section>
 
 <style>
-  .dropzone {
-    display: grid;
-    place-items: center;
-    gap: 0.45rem;
-    padding: 2.7rem 1.5rem;
-    border: 1px dashed var(--border);
-    border-radius: 18px;
-    background: color-mix(in oklab, var(--surface) 86%, transparent);
+  .empty-map {
+    position: absolute;
+    inset: 52px 0 var(--status-h);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 1.5rem;
     text-align: center;
-    cursor: pointer;
-    transition:
-      border-color 0.15s,
-      background 0.15s,
-      transform 0.15s;
+    overflow: auto;
   }
-
-  .dropzone:hover,
-  .dropzone.dragging {
-    border-color: var(--accent);
-    background: var(--accent-dim);
+  strong {
+    font-size: clamp(1rem, 2vw, 1.3rem);
+    font-weight: 500;
   }
-
-  .dropzone.dragging {
-    transform: translateY(-1px);
-  }
-
-  .dropzone.busy {
-    cursor: progress;
-    opacity: 0.8;
-  }
-
-  .drop-icon {
-    color: var(--accent);
-    font-size: 1.9rem;
-    line-height: 1;
-  }
-
-  .drop-hint,
-  .dropzone small {
+  p {
+    margin: 0.5rem 0 0;
     color: var(--muted);
-    font-size: 0.86rem;
-  }
-
-  .dropzone small {
-    margin-top: 0.35rem;
-    font-family: ui-monospace, 'Cascadia Code', monospace;
+    font-size: 0.85rem;
     overflow-wrap: anywhere;
+  }
+  .warning, [role='alert'] strong {
+    color: var(--warning);
   }
 </style>

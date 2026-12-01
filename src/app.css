@@ -1,12 +1,13 @@
 :root {
-  --bg: #0b1014;
-  --surface: #111a20;
-  --surface-2: #16232b;
-  --border: #24343d;
-  --text: #e6edf1;
-  --muted: #8fa3ad;
-  --accent: #59d6b0;
-  --accent-dim: #1d3d35;
+  --bg: #11110f;
+  --surface: #191916;
+  --surface-2: #24231f;
+  --text: #eeeae2;
+  --muted: #aaa69c;
+  --accent: #e0a84a;
+  --accent-dim: #3c3221;
+  --border: #454139;
+  --status-h: 30px;
   --warning: #e2b35b;
   --error: #ff7b72;
   color-scheme: dark;
@@ -27,9 +28,7 @@ body {
 
 body {
   color: var(--text);
-  background:
-    radial-gradient(circle at 12% -10%, rgb(89 214 176 / 10%), transparent 32rem),
-    radial-gradient(circle at 92% 4%, rgb(78 137 190 / 12%), transparent 34rem), var(--bg);
+  background: var(--bg);
 }
 
 a {
@@ -43,6 +42,55 @@ input {
 }
 
 ::selection {
-  color: #07110d;
+  color: #1b1407;
   background: var(--accent);
+}
+
+.map-band {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 6;
+  display: flex;
+  align-items: stretch;
+  min-height: 52px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.tool {
+  min-height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  background: transparent;
+  font-size: 0.8rem;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.tool:hover:not(:disabled) {
+  border-color: var(--muted);
+  background: var(--surface);
+}
+
+.map-status {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  height: var(--status-h);
+  padding: 0 12px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  background: var(--bg);
+  font-size: 0.72rem;
 }

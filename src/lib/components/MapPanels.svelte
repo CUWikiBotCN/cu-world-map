@@ -111,6 +111,12 @@ export function showSelection() {
   layout = selectionLayout(layout, mode)
 }
 
+export function dismissInspector() {
+  if (!visible('inspector')) return false
+  layout = togglePanel(layout, mode, 'inspector')
+  return true
+}
+
 /** The layer title or warning badge asked for the inspector; focus stays on that button. */
 export function openInspector() {
   layout = openPanel(layout, mode, 'inspector')

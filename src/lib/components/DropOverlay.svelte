@@ -17,8 +17,7 @@ import { zh } from '../strings/zh'
     z-index: 100;
     display: grid;
     place-items: center;
-    background: rgb(4 8 12 / 72%);
-    backdrop-filter: blur(3px);
+    background: color-mix(in srgb, var(--bg) 84%, transparent);
     pointer-events: none;
   }
 
@@ -28,8 +27,8 @@ import { zh } from '../strings/zh'
     gap: 0.35rem;
     padding: 1.4rem 2rem;
     border: 1px dashed var(--accent);
-    border-radius: 16px;
-    background: rgb(7 11 14 / 92%);
+    border-radius: 4px;
+    background: var(--surface);
     text-align: center;
   }
 

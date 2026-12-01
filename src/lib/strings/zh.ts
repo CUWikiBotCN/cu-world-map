@@ -6,10 +6,10 @@ export const zh = {
   },
   open: {
     inputLabel: '选择导出包',
-    pickerLabel: '选择 CuWorldExport 导出包',
+    failed: '打开导出包失败',
     reading: '正在读取导出包…',
     dropPrompt: '把 .cuwe.zip 拖到这里',
-    pickerHint: '或点击选择文件。文件只在浏览器里读取，不会上传。',
+    pickerHint: '也可从右上角打开文件。导出包仅在本地读取。',
     overlayTitle: '松开以打开压缩包',
     overlayHint: '会替换当前地图，文件只在本地读取',
   },
@@ -23,6 +23,8 @@ export const zh = {
     },
   },
   map: {
+    shortcutHelp: '快捷键',
+    closeDialog: '关闭',
     canvasLabel: '地层地图，可拖动平移和缩放',
     hover: {
       rawName: '原名',
@@ -59,8 +61,19 @@ export const zh = {
     close: '关闭面板',
     resizeDisplay: '调整显示面板宽度',
     resizeInspector: '调整检查器宽度',
+    restoreHint: '按 H 显示面板',
     openLayer: '在检查器中查看本层信息',
   },
+  shortcuts: [
+    ['方向键 / W A S D', '平移（按住连续移动）'],
+    ['+ / −', '放大 / 缩小'],
+    ['0 / C', '整层 / 回到相机'],
+    ['L', '游戏光照 / 全亮'],
+    ['H', '隐藏 / 恢复面板'],
+    ['Esc', '关闭对话框、检查器或清除选中'],
+    ['Ctrl+O / ⌘O', '打开文件'],
+    ['?', '快捷键'],
+  ],
   zoom: {
     railLabel: '地图导航',
     zoomIn: '放大',

@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
   <title>CU 地层地图</title>
-  <rect width="32" height="32" rx="7" fill="#111a20"/>
-  <g fill="none" stroke="#59d6b0" stroke-width="1.5">
+  <rect width="32" height="32" rx="7" fill="#191916"/>
+  <g fill="none" stroke="#e0a84a" stroke-width="1.5">
     <path d="M6 6h20v20H6z"/>
     <path d="M6 12.7h20M6 19.3h20M12.7 6v20M19.3 6v20"/>
   </g>

@@ -64,6 +64,24 @@ let stats = $state<ViewerStats | null>(null)
 let viewerError = $state('')
 let imageDialog = $state.raw<AbortController | null>(null)
 let dialogRevision = 0
+let chromeHidden = $state(false)
+let hintVisible = $state(false)
+let hintTimer: ReturnType<typeof setTimeout>
+let previousFocus: HTMLElement | null = null
+let helpDialog: HTMLDialogElement
+let helpButton: HTMLButtonElement
+const movement: Record<string, [number, number]> = {
+  w: [0, 1],
+  arrowup: [0, 1],
+  s: [0, -1],
+  arrowdown: [0, -1],
+  a: [1, 0],
+  arrowleft: [1, 0],
+  d: [-1, 0],
+  arrowright: [-1, 0],
+}
+const heldKeys = new Set<string>()
+let panTime = 0
 let saveButton: HTMLButtonElement
 let objectQuery = $state('')
 
@@ -186,6 +204,7 @@ function stopViewer() {
   closeSaveDialog()
   clearHover()
   running = false
+  heldKeys.clear()
   if (frame) cancelAnimationFrame(frame)
   frame = 0
   firstFrameStart = null
@@ -224,6 +243,23 @@ function onResize() {
 
 function loop(time: number) {
   if (!running) return
+  if (heldKeys.size && viewer && canvas) {
+    let dx = 0,
+      dy = 0
+    for (const key of heldKeys) {
+      dx += movement[key][0]
+      dy += movement[key][1]
+    }
+    const distance = (Math.min(50, Math.max(0, time - panTime)) * 0.48) / (Math.hypot(dx, dy) || 1)
+    panTime = time
+    if (dx || dy) {
+      viewer.pan(
+        (dx * distance * canvas.width) / canvas.clientWidth,
+        (dy * distance * canvas.height) / canvas.clientHeight,
+      )
+      dirty = true
+    }
+  }
   applyGestureMotion()
   if (pendingHover && time >= pendingHover.due) {
     showHover(pendingHover.x, pendingHover.y)
@@ -317,6 +353,7 @@ function onPointerMove(event: PointerEvent) {
   }
   clearHover()
   if (
+    !chromeHidden &&
     event.pointerType !== 'touch' &&
     event.buttons === 0 &&
     (viewSettings.objectHover ||
@@ -379,7 +416,7 @@ function pickAt(event: PointerEvent) {
   const rect = canvas.getBoundingClientRect()
   try {
     selection = pickCanvasPoint(event.clientX - rect.left, event.clientY - rect.top, rect)
-    panels?.showSelection()
+    if (!chromeHidden) panels?.showSelection()
   } catch (cause) {
     viewerError = errorText(cause)
   }
@@ -390,19 +427,25 @@ function onDoubleClick(event: MouseEvent) {
   if (!viewer || !canvas) return
   const rect = canvas.getBoundingClientRect()
   const scale = canvas.width / Math.max(rect.width, 1)
-  viewer.zoomAt(2, (event.clientX - rect.left) * scale, (event.clientY - rect.top) * scale)
+  viewer.zoomAt(
+    event.shiftKey ? 0.5 : 2,
+    (event.clientX - rect.left) * scale,
+    (event.clientY - rect.top) * scale,
+  )
   dirty = true
 }
 
 function frameMap(wholeLayer: boolean) {
   if (!viewer || !canvas || !panels) return
   const rect = canvas.getBoundingClientRect()
-  const area = panels.navigationBounds(
-    rect.left,
-    rect.top + topbarHeight,
-    rect.right,
-    statusBar.getBoundingClientRect().top,
-  )
+  const area = chromeHidden
+    ? rect
+    : panels.navigationBounds(
+        rect.left,
+        rect.top + topbarHeight,
+        rect.right,
+        statusBar.getBoundingClientRect().top,
+      )
   if (area.right <= area.left || area.bottom <= area.top) return
   clearHover()
   viewer.frameMap(
@@ -447,6 +490,7 @@ function toggleLighting() {
 
 function openSaveDialog() {
   if (!viewer || !ready || rebuilding || imageDialog) return
+  heldKeys.clear()
   resetGesture()
   clearHover()
   saveButton.focus()
@@ -469,6 +513,101 @@ function closeSaveDialog(restoreFocus = false) {
   }
 }
 
+function toggleChrome() {
+  chromeHidden = !chromeHidden
+  clearHover()
+  clearTimeout(hintTimer)
+  hintVisible = chromeHidden
+  if (chromeHidden) {
+    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    canvas?.focus({ preventScroll: true })
+    hintTimer = setTimeout(() => {
+      hintVisible = false
+    }, 2000)
+  } else if (previousFocus?.isConnected && previousFocus !== document.body) {
+    const target = previousFocus
+    void tick().then(() => target.focus({ preventScroll: true }))
+  }
+}
+
+function openHelp() {
+  heldKeys.clear()
+  helpDialog.showModal()
+}
+
+function keyboard(event: KeyboardEvent) {
+  if (
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    imageDialog ||
+    helpDialog?.open ||
+    !ready ||
+    rebuilding
+  )
+    return
+  const target = event.target
+  if (
+    target instanceof HTMLElement &&
+    (target.isContentEditable ||
+      target.closest('input, textarea, select, [role="textbox"], [role="separator"]'))
+  )
+    return
+  const key = event.key.toLowerCase()
+  if (event.shiftKey && !['?', '+'].includes(key)) return
+  if (Object.hasOwn(movement, key)) {
+    if (!event.repeat && !heldKeys.has(key) && viewer && canvas) {
+      const [x, y] = movement[key]
+      viewer.pan(
+        (8 * x * canvas.width) / canvas.clientWidth,
+        (8 * y * canvas.height) / canvas.clientHeight,
+      )
+      dirty = true
+    }
+    if (!heldKeys.size) panTime = performance.now()
+    heldKeys.add(key)
+    clearHover()
+  } else {
+    if (!['h', 'escape', '0', 'c', '+', '-', 'l', '?'].includes(key)) return
+    if (event.repeat && key !== '+' && key !== '-') {
+      event.preventDefault()
+      return
+    }
+    switch (key) {
+      case 'h':
+        toggleChrome()
+        break
+      case 'escape':
+        if (chromeHidden || !panels?.dismissInspector()) selection = null
+        break
+      case '0':
+        frameMap(true)
+        break
+      case 'c':
+        frameMap(false)
+        break
+      case '+':
+        zoomBy(1.5)
+        break
+      case '-':
+        zoomBy(1 / 1.5)
+        break
+      case 'l':
+        if (stats?.lighting_available) toggleLighting()
+        break
+      case '?':
+        openHelp()
+        break
+    }
+  }
+  event.preventDefault()
+}
+
+onDestroy(() => clearTimeout(hintTimer))
+
 function errorText(cause: unknown): string {
   if (typeof cause === 'string') return cause
   if (cause instanceof Error) return cause.message
@@ -480,8 +619,10 @@ function layerKind(s: ExportSummary): string {
 }
 </script>
 
+<svelte:window onkeydown={keyboard} onkeyup={(event) => heldKeys.delete(event.key.toLowerCase())} onblur={() => heldKeys.clear()} onfocusin={() => heldKeys.clear()} />
 <section class="map-frame" style:--topbar-h={`${topbarHeight}px`}>
     <canvas
+      tabindex="-1"
       bind:this={canvas}
       use:mapInput
       class:dragging
@@ -513,6 +654,7 @@ function layerKind(s: ExportSummary): string {
       </div>
     {/if}
     <!-- One docked band: layer plate (opens 本层), warnings (opens 数据), lighting, file, export. -->
+    <div hidden={chromeHidden}>
     <header class="map-band" data-mode={mode} bind:offsetHeight={topbarHeight}>
       <button
         type="button"
@@ -545,6 +687,7 @@ function layerKind(s: ExportSummary): string {
         </button>
       {/if}
       <div class="band-tools">
+        <button class="tool help" type="button" bind:this={helpButton} aria-label={zh.map.shortcutHelp} aria-keyshortcuts="?" title={zh.map.shortcutHelp} onclick={openHelp}>?</button>
         {#if stats?.lighting_available}
           <button
             type="button"
@@ -604,15 +747,6 @@ function layerKind(s: ExportSummary): string {
       inspector={inspectorContent}
       rail={railContent}
     />
-    {#if imageDialog && viewer}
-      <SaveImageDialog
-        {viewer}
-        layer={summary.layer.index}
-        bloom={viewSettings.post.enabled && viewSettings.post.bloom}
-        signal={imageDialog.signal}
-        onClose={() => closeSaveDialog(true)}
-      />
-    {/if}
     <footer class="map-status" bind:this={statusBar}>
       <div class="map-hud">
         {#if stats}
@@ -636,6 +770,28 @@ function layerKind(s: ExportSummary): string {
         </a>
       </span>
     </footer>
+    </div>
+    {#if hintVisible}<span class="chrome-hint" role="status">{zh.panels.restoreHint}</span>{/if}
+    <dialog class="key-help" bind:this={helpDialog} aria-labelledby="key-title" onclose={() => {
+      if (chromeHidden) canvas?.focus()
+      else if (document.activeElement === document.body) helpButton?.focus()
+    }}>
+      <h2 id="key-title">{zh.map.shortcutHelp}</h2>
+      <dl>
+        {#each zh.shortcuts as [keys, action]}<div><dt>{keys}</dt><dd>{action}</dd></div>{/each}
+      </dl>
+      <button class="tool" type="button" onclick={() => helpDialog.close()}>{zh.map.closeDialog}</button>
+    </dialog>
+    {#if imageDialog && viewer}
+      <SaveImageDialog
+        {viewer}
+        layer={summary.layer.index}
+        bloom={viewSettings.post.enabled && viewSettings.post.bloom}
+        signal={imageDialog.signal}
+        onClose={() => closeSaveDialog(true)}
+      />
+    {/if}
+
     {#if !ready && !displayError}
       <div class="map-overlay">{zh.map.preparingOverlay}</div>
     {/if}
@@ -653,19 +809,50 @@ function layerKind(s: ExportSummary): string {
 </section>
 
 <style>
-  /* The map fills the window; every panel floats over it, so opening one never resizes the canvas.
-     Opened-map tokens ("dark editing desk") are scoped here so the opening page keeps its palette;
-     the panels and the save dialog inherit them. */
+  .chrome-hint {
+    position: absolute;
+    bottom: 12px;
+    right: 12px;
+    padding: 6px 12px;
+    background: var(--surface);
+    color: var(--text);
+    pointer-events: none;
+  }
+  .key-help {
+    width: min(25rem, 92vw);
+    max-height: 90dvh;
+    padding: 1.25rem;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+  .key-help::backdrop {
+    background: rgb(0 0 0 / 55%);
+  }
+  .key-help h2 {
+    margin: 0;
+    font-size: 1.15rem;
+  }
+  .key-help dl > div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .key-help dt {
+    font-family: ui-monospace, monospace;
+  }
+  .key-help dd {
+    margin: 0;
+    color: var(--muted);
+  }
+  .help.tool {
+    padding: 0 8px;
+  }
+
   .map-frame {
-    --bg: #11110f;
-    --surface: #191916;
-    --surface-2: #24231f;
-    --text: #eeeae2;
-    --muted: #aaa69c;
-    --accent: #e0a84a;
-    --accent-dim: #3c3221;
-    --border: #454139;
-    --status-h: 30px;
     /* Panels dock flush under the band. */
     --top: var(--topbar-h, 52px);
     position: fixed;
@@ -712,19 +899,6 @@ function layerKind(s: ExportSummary): string {
   .map-tooltip.upward { --tooltip-y: calc(-100% - 12px); }
 
   /* Top band: one docked strip, hairline-divided, no floating pills. */
-  .map-band {
-    position: absolute;
-    top: 0;
-    right: 0;
-    left: 0;
-    z-index: 6;
-    display: flex;
-    align-items: stretch;
-    min-height: 52px;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg);
-  }
-
   /* Editorial plate: small tracked layer number over the prominent layer name. */
   .plate {
     display: flex;
@@ -818,24 +992,6 @@ function layerKind(s: ExportSummary): string {
     background: var(--border);
   }
 
-  .tool {
-    min-height: 34px;
-    padding: 0 14px;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    color: var(--text);
-    background: transparent;
-    font-size: 0.8rem;
-    letter-spacing: 0.04em;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  .tool:hover:not(:disabled) {
-    border-color: var(--muted);
-    background: var(--surface);
-  }
-
   .toggle {
     border-color: transparent;
     color: var(--muted);
@@ -896,24 +1052,6 @@ function layerKind(s: ExportSummary): string {
 
   .map-band[data-mode='portrait'] .tool {
     padding: 0 10px;
-  }
-
-  .map-status {
-    position: absolute;
-    right: 0;
-    bottom: 0;
-    left: 0;
-    z-index: 4;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 1rem;
-    height: var(--status-h);
-    padding: 0 12px;
-    border-top: 1px solid var(--border);
-    color: var(--muted);
-    background: var(--bg);
-    font-size: 0.72rem;
   }
 
   .map-hud {
