@@ -73,6 +73,7 @@ function showSearchMatches(keys: string[]) {
 let mode = $state<LayoutMode>(currentLayoutMode())
 let panels = $state<ReturnType<typeof MapPanels>>()
 let topbarHeight = $state(44)
+let statusBar: HTMLElement
 let inspectorTab = $state<InspectorTab>('layer')
 let selection = $state<PickResult | null>(null)
 let dragging = $state(false)
@@ -393,15 +394,24 @@ function onDoubleClick(event: MouseEvent) {
   dirty = true
 }
 
-function fit() {
+function frameMap(wholeLayer: boolean) {
+  if (!viewer || !canvas || !panels) return
+  const rect = canvas.getBoundingClientRect()
+  const area = panels.navigationBounds(
+    rect.left,
+    rect.top + topbarHeight,
+    rect.right,
+    statusBar.getBoundingClientRect().top,
+  )
+  if (area.right <= area.left || area.bottom <= area.top) return
   clearHover()
-  viewer?.fit()
-  dirty = true
-}
-
-function focusCamera() {
-  clearHover()
-  viewer?.focusCamera()
+  viewer.frameMap(
+    wholeLayer,
+    (area.left - rect.left) / rect.width,
+    (area.top - rect.top) / rect.height,
+    (area.right - rect.left) / rect.width,
+    (area.bottom - rect.top) / rect.height,
+  )
   dirty = true
 }
 
@@ -583,8 +593,8 @@ function layerKind(s: ExportSummary): string {
         orientation={mode === 'portrait' ? 'horizontal' : 'vertical'}
         onZoomIn={() => zoomBy(1.5)}
         onZoomOut={() => zoomBy(1 / 1.5)}
-        onFit={fit}
-        onFocus={focusCamera}
+        onFit={() => frameMap(true)}
+        onFocus={() => frameMap(false)}
       />
     {/snippet}
     <MapPanels
@@ -603,7 +613,7 @@ function layerKind(s: ExportSummary): string {
         onClose={() => closeSaveDialog(true)}
       />
     {/if}
-    <footer class="map-status">
+    <footer class="map-status" bind:this={statusBar}>
       <div class="map-hud">
         {#if stats}
           <span>{stats.pixels_per_unit.toFixed(2)} px/{zh.map.tileUnit}</span>

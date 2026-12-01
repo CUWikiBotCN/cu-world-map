@@ -48,6 +48,7 @@ const RAIL_GAP = 12
 let layout = $state(initialPanelLayout())
 let viewportWidth = $state(globalThis.innerWidth ?? WIDE_MIN_WIDTH)
 let sheetBar = $state<HTMLElement>()
+let railDock: HTMLElement
 let panels = $state<Record<PanelId, HTMLElement | undefined>>({
   display: undefined,
   inspector: undefined,
@@ -113,6 +114,37 @@ export function showSelection() {
 /** The layer title or warning badge asked for the inspector; focus stays on that button. */
 export function openInspector() {
   layout = openPanel(layout, mode, 'inspector')
+}
+
+/** Trim docked tools from the band-to-status region only when navigation is requested. */
+export function navigationBounds(left: number, top: number, right: number, bottom: number) {
+  const rail = railDock.getBoundingClientRect()
+  if (mode === 'portrait' && sheetBar) {
+    // Use the destination stop even when the bar is still animating toward it.
+    const height =
+      dragHeight ?? currentSheetHeight(sheetHeights(window.innerHeight, sheetBar.offsetHeight))
+    bottom -= height + sheetBar.offsetHeight + rail.height + 8
+  } else if (mode === 'landscape' && sheetBar) {
+    left = Math.max(left, rail.right)
+    const bar = sheetBar.getBoundingClientRect()
+    if (sheetOpen) right = Math.min(right, bar.left)
+    else top = Math.max(top, bar.bottom)
+  } else {
+    right = Math.min(right, rail.left)
+    for (const { id } of PANELS) {
+      const panel = panels[id]
+      if (!panel) continue
+      const bounds = panel.getBoundingClientRect()
+      if (!visible(id)) top = Math.max(top, bounds.bottom)
+      else if (id === 'display') {
+        left = Math.max(
+          left,
+          panel.querySelector('.resizer')?.getBoundingClientRect().right ?? bounds.right,
+        )
+      } else right = Math.min(right, bounds.left)
+    }
+  }
+  return { left, top, right, bottom }
 }
 
 function visible(id: PanelId): boolean {
@@ -417,6 +449,7 @@ function onResizeKey(event: KeyboardEvent, id: PanelId) {
 
 <div
   class="rail-dock"
+  bind:this={railDock}
   class:dragging={dragHeight !== null}
   data-mode={mode}
   data-sheet={layout.sheet}

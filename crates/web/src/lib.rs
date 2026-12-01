@@ -4,6 +4,7 @@ mod export;
 mod scene_transfer;
 
 use cu_world_map_core::{Export, GroupRegistry};
+use cu_world_map_render::camera::NavigationFrame;
 use cu_world_map_render::scene::{
     Scene, SceneOptions, SceneStats, build_scene_profiled, build_scene_with_options,
 };
@@ -135,6 +136,7 @@ pub struct MapViewer {
     render_format: wgpu::TextureFormat,
     renderer: Renderer,
     camera: ViewCamera,
+    navigation: NavigationFrame,
     focus: [f32; 2],
     layer_size: [u32; 2],
     half_width: f32,
@@ -236,6 +238,7 @@ impl MapViewer {
             render_format,
             renderer,
             camera,
+            navigation: NavigationFrame::FULL,
             focus,
             layer_size: [scene.width, scene.height],
             half_width,
@@ -261,7 +264,7 @@ impl MapViewer {
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         self.camera.viewport = [width as f32, height as f32];
-        self.camera.clamp_center(self.half_width, self.half_height);
+        self.clamp_camera();
     }
 
     /// Upload the replacement before changing the active renderer. The surface and camera stay live.
@@ -284,31 +287,41 @@ impl MapViewer {
         self.chunk_cols = viewer.chunk_cols;
         self.chunk_rows = viewer.chunk_rows;
         self.scene = scene.stats;
-        self.camera.clamp_center(self.half_width, self.half_height);
+        self.clamp_camera();
         Ok(())
     }
 
     #[wasm_bindgen(js_name = "focusCamera")]
     pub fn focus_camera(&mut self) {
-        self.camera.center = self.focus;
-        self.camera.pixels_per_unit = 8.0;
-        self.camera.clamp_center(self.half_width, self.half_height);
+        self.frame_map(false, 0.0, 0.0, 1.0, 1.0);
     }
 
     pub fn fit(&mut self) {
-        let width = self.camera.viewport[0].max(1.0);
-        let height = self.camera.viewport[1].max(1.0);
-        let world_width = self.half_width * 2.0 + 8.0;
-        let world_height = self.half_height * 2.0 + 8.0;
-        self.camera.pixels_per_unit = (width / world_width).min(height / world_height);
-        self.camera.center = [0.0, 0.0];
-        self.camera.clamp_center(self.half_width, self.half_height);
+        self.frame_map(true, 0.0, 0.0, 1.0, 1.0);
+    }
+
+    #[wasm_bindgen(js_name = "frameMap")]
+    pub fn frame_map(&mut self, whole_layer: bool, left: f32, top: f32, right: f32, bottom: f32) {
+        let Some(frame) = NavigationFrame::from_edges(left, top, right, bottom) else {
+            return;
+        };
+        self.navigation = frame;
+        let target = if whole_layer {
+            self.camera.pixels_per_unit =
+                frame.fit_scale(&self.camera, self.half_width, self.half_height);
+            [0.0, 0.0]
+        } else {
+            self.camera.pixels_per_unit = 8.0;
+            self.focus
+        };
+        frame.place(&mut self.camera, target);
+        self.clamp_camera();
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
         self.camera.center[0] -= dx / self.camera.pixels_per_unit;
         self.camera.center[1] += dy / self.camera.pixels_per_unit;
-        self.camera.clamp_center(self.half_width, self.half_height);
+        self.clamp_camera();
     }
 
     #[wasm_bindgen(js_name = "zoomAt")]
@@ -333,7 +346,7 @@ impl MapViewer {
             before[0] - (to_x - self.camera.viewport[0] * 0.5) / next,
             before[1] + (to_y - self.camera.viewport[1] * 0.5) / next,
         ];
-        self.camera.clamp_center(self.half_width, self.half_height);
+        self.clamp_camera();
     }
 
     /// Return the block, liquid and topmost objects under a canvas pixel.
@@ -457,11 +470,14 @@ impl MapViewer {
     }
 
     fn min_pixels_per_unit(&self) -> f32 {
-        let width = self.camera.viewport[0].max(1.0);
-        let height = self.camera.viewport[1].max(1.0);
-        let world_width = self.half_width * 2.0 + 8.0;
-        let world_height = self.half_height * 2.0 + 8.0;
-        (width / world_width).min(height / world_height) * 0.5
+        self.navigation
+            .fit_scale(&self.camera, self.half_width, self.half_height)
+            * 0.5
+    }
+
+    fn clamp_camera(&mut self) {
+        self.navigation
+            .clamp(&mut self.camera, self.half_width, self.half_height);
     }
 
     fn max_pixels_per_unit(&self) -> f32 {
