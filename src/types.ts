@@ -113,3 +113,26 @@ export interface ViewerStats {
   wasm_memory_bytes: number
   scene: SceneStats
 }
+
+export interface PickBlock {
+  x: number
+  y: number
+  block_id: number
+  block_name: string
+  liquid: string | null
+}
+
+export interface PickObjectView {
+  id: number
+  name: string
+  base_name: string
+  group: string
+  type_key: string
+  x: number
+  y: number
+}
+
+export interface PickResult {
+  block: PickBlock | null
+  objects: PickObjectView[]
+}

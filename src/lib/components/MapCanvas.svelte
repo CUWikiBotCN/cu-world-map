@@ -1,6 +1,6 @@
 <script lang="ts">
 import { untrack } from 'svelte'
-import type { ExportSummary, ViewerStats } from '../../types'
+import type { ExportSummary, PickResult, ViewerStats } from '../../types'
 import { createViewer, type MapViewer } from '../export'
 import { formatBytes, formatCount } from '../format'
 import type { ViewSettings } from '../generated/ViewSettings'
@@ -12,6 +12,7 @@ import {
   viewSettings,
 } from '../stores/view-settings.svelte'
 import DisplayPanel from './DisplayPanel.svelte'
+import Inspector from './Inspector.svelte'
 import ZoomControls from './ZoomControls.svelte'
 
 let {
@@ -40,11 +41,14 @@ let frame = 0
 let dirty = true
 let stats = $state<ViewerStats | null>(null)
 let viewerError = $state('')
-let showDisplay = $state(false)
+let panel = $state<'display' | 'inspector' | null>(null)
+let selection = $state<PickResult | null>(null)
 let dragging = $state(false)
 let resizeObserver: ResizeObserver | null = null
 let pointerId: number | null = null
 let lastPointer: [number, number] = [0, 0]
+let pointerStart: [number, number] = [0, 0]
+let pointerMoved = false
 let lastStatsAt = 0
 let firstFrameStart: number | null = null
 let startedVersion = -1
@@ -131,6 +135,7 @@ function stopViewer() {
   }
   ready = false
   stats = null
+  selection = null
   pointerId = null
   dragging = false
 }
@@ -196,12 +201,20 @@ function onPointerDown(event: PointerEvent) {
   event.preventDefault()
   pointerId = event.pointerId
   lastPointer = [event.clientX, event.clientY]
+  pointerStart = [event.clientX, event.clientY]
+  pointerMoved = false
   dragging = true
   canvas.setPointerCapture(event.pointerId)
 }
 
 function onPointerMove(event: PointerEvent) {
   if (!viewer || !canvas || pointerId !== event.pointerId) return
+  if (
+    Math.abs(event.clientX - pointerStart[0]) > 4 ||
+    Math.abs(event.clientY - pointerStart[1]) > 4
+  ) {
+    pointerMoved = true
+  }
   const rect = canvas.getBoundingClientRect()
   const scale = canvas.width / Math.max(rect.width, 1)
   const dx = (event.clientX - lastPointer[0]) * scale
@@ -213,10 +226,27 @@ function onPointerMove(event: PointerEvent) {
 
 function onPointerUp(event: PointerEvent) {
   if (pointerId !== event.pointerId) return
+  const clicked = !pointerMoved
   pointerId = null
   dragging = false
   if (canvas?.hasPointerCapture(event.pointerId)) {
     canvas.releasePointerCapture(event.pointerId)
+  }
+  if (clicked) pickAt(event)
+}
+
+function pickAt(event: PointerEvent) {
+  if (!viewer || !canvas) return
+  const rect = canvas.getBoundingClientRect()
+  const scale = canvas.width / Math.max(rect.width, 1)
+  try {
+    selection = viewer.pick(
+      (event.clientX - rect.left) * scale,
+      (event.clientY - rect.top) * scale,
+    ) as PickResult
+    panel = 'inspector'
+  } catch (cause) {
+    viewerError = errorText(cause)
   }
 }
 
@@ -346,7 +376,18 @@ function layerKind(s: ExportSummary): string {
         onclick={toggleLiquids}>液体</button
       >
       <span class="divider"></span>
-      <button type="button" class:on={showDisplay} aria-pressed={showDisplay} onclick={() => (showDisplay = !showDisplay)}>显示</button>
+      <button
+        type="button"
+        class:on={panel === 'display'}
+        aria-pressed={panel === 'display'}
+        onclick={() => (panel = panel === 'display' ? null : 'display')}>显示</button
+      >
+      <button
+        type="button"
+        class:on={panel === 'inspector'}
+        aria-pressed={panel === 'inspector'}
+        onclick={() => (panel = panel === 'inspector' ? null : 'inspector')}>检查</button
+      >
       <span class="divider"></span>
       {#if stats?.lighting_available}
         <button
@@ -378,8 +419,10 @@ function layerKind(s: ExportSummary): string {
     {#if displayError}
       <div class="map-overlay error">{displayError}</div>
     {/if}
-    {#if showDisplay && stats}
-      <DisplayPanel {stats} onClose={() => (showDisplay = false)} />
+    {#if panel === 'display' && stats}
+      <DisplayPanel {stats} onClose={() => (panel = null)} />
+    {:else if panel === 'inspector'}
+      <Inspector {summary} {stats} {selection} onClose={() => (panel = null)} />
     {/if}
   </div>
   <p class="map-hint">
