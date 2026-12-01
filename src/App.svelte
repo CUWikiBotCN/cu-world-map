@@ -2,7 +2,14 @@
 import { onMount, tick } from 'svelte'
 import { createViewer, loadExport, type MapViewer } from './lib/export'
 import { formatBytes, formatCount, formatTimestamp } from './lib/format'
+import type { ViewSettings } from './lib/generated/ViewSettings'
 import type { SceneParts } from './lib/scene-wire'
+import {
+  bindViewSettingsApplier,
+  FULLBRIGHT_AMBIENT_BOOST,
+  updateViewSettings,
+  viewSettings,
+} from './lib/stores/view-settings.svelte'
 import type { ExportSummary, ViewerStats } from './types'
 
 let summary = $state<ExportSummary | null>(null)
@@ -14,12 +21,9 @@ let dropActive = $state(false)
 let webgpu = $state<'checking' | 'available' | 'missing'>('checking')
 let viewerBusy = $state(false)
 let viewerError = $state('')
-let backgroundsOn = $state(true)
-let liquidsOn = $state(true)
 let worldOn = $state(true)
 let playerOn = $state(true)
 let sceneOn = $state(true)
-let fullbrightOn = $state(false)
 let stats = $state<ViewerStats | null>(null)
 let dragging = $state(false)
 let fileInput: HTMLInputElement
@@ -35,6 +39,7 @@ let pointerId: number | null = null
 let lastPointer: [number, number] = [0, 0]
 
 onMount(() => {
+  bindViewSettingsApplier(applyViewSettings)
   void detectWebgpu()
   window.addEventListener('dragover', onWindowDragOver)
   window.addEventListener('dragleave', onWindowDragLeave)
@@ -45,6 +50,7 @@ onMount(() => {
     window.removeEventListener('dragleave', onWindowDragLeave)
     window.removeEventListener('drop', onWindowDrop)
     window.removeEventListener('dragend', onWindowDragEnd)
+    bindViewSettingsApplier(null)
     stopViewer()
   }
 })
@@ -167,14 +173,11 @@ async function startViewer(scene: SceneParts, startedAt: number) {
   element.width = width
   element.height = height
   viewer = await createViewer(scene, element, width, height)
-  backgroundsOn = true
-  liquidsOn = true
   worldOn = true
   playerOn = true
   sceneOn = true
-  fullbrightOn = false
-  viewer.setLayers(true, true, true, true, true)
-  viewer.setFullbright(false)
+  applyViewSettings()
+  applyCategoryLayers()
   viewer.focusCamera()
   resizeObserver = new ResizeObserver(onResize)
   resizeObserver.observe(host)
@@ -309,47 +312,56 @@ function focusCamera() {
   dirty = true
 }
 
-function toggleLighting() {
-  if (!viewer || !stats) return
-  viewer.setLighting(!stats.lighting_enabled)
-  stats = viewer.stats() as ViewerStats
+function applyViewSettings(settings: ViewSettings = $state.snapshot(viewSettings) as ViewSettings) {
+  if (!viewer) return
+  viewer.apply(settings)
   dirty = true
 }
 
-function applyLayers() {
-  viewer?.setLayers(backgroundsOn, liquidsOn, worldOn, playerOn, sceneOn)
+function applyCategoryLayers() {
+  viewer?.setLayers(worldOn, playerOn, sceneOn)
   dirty = true
+}
+
+function toggleLighting() {
+  if (!viewer) return
+  updateViewSettings((settings) => {
+    settings.lighting = settings.lighting === 'game' ? 'unlit' : 'game'
+  })
 }
 
 function toggleBackgrounds() {
-  backgroundsOn = !backgroundsOn
-  applyLayers()
+  updateViewSettings((settings) => {
+    settings.backgroundWalls = !settings.backgroundWalls
+  })
 }
 
 function toggleLiquids() {
-  liquidsOn = !liquidsOn
-  applyLayers()
+  updateViewSettings((settings) => {
+    settings.liquids.enabled = !settings.liquids.enabled
+  })
 }
 
 function toggleWorld() {
   worldOn = !worldOn
-  applyLayers()
+  applyCategoryLayers()
 }
 
 function togglePlayer() {
   playerOn = !playerOn
-  applyLayers()
+  applyCategoryLayers()
 }
 
 function toggleScene() {
   sceneOn = !sceneOn
-  applyLayers()
+  applyCategoryLayers()
 }
 
 function toggleFullbright() {
-  fullbrightOn = !fullbrightOn
-  viewer?.setFullbright(fullbrightOn)
-  dirty = true
+  updateViewSettings((settings) => {
+    settings.ambientBoost =
+      settings.ambientBoost >= FULLBRIGHT_AMBIENT_BOOST ? 0 : FULLBRIGHT_AMBIENT_BOOST
+  })
 }
 
 async function savePng() {
@@ -456,7 +468,7 @@ function layerKind(s: ExportSummary): string {
             <button type="button" onclick={fit}>整层</button>
             {#if stats?.lighting_available}
               <button type="button" onclick={toggleLighting}>
-                {stats.lighting_enabled ? '无光照' : '光照'}
+                {viewSettings.lighting === 'game' ? '无光照' : '光照'}
               </button>
             {/if}
             <button type="button" onclick={openPicker}>换文件</button>
@@ -466,14 +478,14 @@ function layerKind(s: ExportSummary): string {
           <span>图层</span>
           <button
             type="button"
-            class:off={!backgroundsOn}
-            aria-pressed={backgroundsOn}
+            class:off={!viewSettings.backgroundWalls}
+            aria-pressed={viewSettings.backgroundWalls}
             onclick={toggleBackgrounds}>背景</button
           >
           <button
             type="button"
-            class:off={!liquidsOn}
-            aria-pressed={liquidsOn}
+            class:off={!viewSettings.liquids.enabled}
+            aria-pressed={viewSettings.liquids.enabled}
             onclick={toggleLiquids}>液体</button
           >
           <button
@@ -501,9 +513,9 @@ function layerKind(s: ExportSummary): string {
           {#if stats?.lighting_available}
             <button
               type="button"
-              class:on={fullbrightOn}
-              aria-pressed={fullbrightOn}
-              title="游戏 fullbright：环境光 +0.7，点光源保留"
+              class:on={viewSettings.ambientBoost >= FULLBRIGHT_AMBIENT_BOOST}
+              aria-pressed={viewSettings.ambientBoost >= FULLBRIGHT_AMBIENT_BOOST}
+              title={`游戏 fullbright：环境光 +${FULLBRIGHT_AMBIENT_BOOST}，点光源保留`}
               onclick={toggleFullbright}>提亮</button
             >
           {/if}
@@ -516,7 +528,7 @@ function layerKind(s: ExportSummary): string {
             <span>{formatCount(stats.scene.block_instances)} 物块</span>
             <span>wasm {formatBytes(stats.wasm_memory_bytes)}</span>
             {#if stats.lighting_available}
-              <span>{stats.lighting_enabled ? '光照' : '无光照'}</span>
+              <span>{viewSettings.lighting === 'game' ? '光照' : '无光照'}</span>
             {/if}
           {:else}
             <span>准备地图…</span>

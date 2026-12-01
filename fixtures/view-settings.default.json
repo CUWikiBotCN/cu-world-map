@@ -1,0 +1,38 @@
+{
+  "lighting": "game",
+  "ambientBoost": 0.0,
+  "lightIntensity": 1.0,
+  "post": {
+    "enabled": true,
+    "colorGrading": true,
+    "bloom": true,
+    "bloomIntensity": 1.0,
+    "posterize": true,
+    "posterizeSteps": null,
+    "brightness": null
+  },
+  "liquids": {
+    "enabled": true,
+    "settle": true,
+    "shading": "game"
+  },
+  "wallhole": "viewport",
+  "wwmr": "native",
+  "inactiveObjects": "asGame",
+  "otherPlayers": true,
+  "objectSource": "all",
+  "hostSyncedOverlay": false,
+  "observer": "auto",
+  "terrain": true,
+  "backgroundWalls": true,
+  "lights": true,
+  "groups": {},
+  "types": {},
+  "background": {
+    "followExport": true,
+    "color": null
+  },
+  "minification": "smooth",
+  "syncOverlay": false,
+  "showPlayerNames": true
+}

@@ -313,11 +313,6 @@ impl MapViewer {
         self.zoom_at(factor, x, y);
     }
 
-    #[wasm_bindgen(js_name = "setLighting")]
-    pub fn set_lighting(&mut self, enabled: bool) {
-        self.renderer.set_lighting(enabled);
-    }
-
     /// Apply the single UI-owned settings object. Replaces the per-control setters.
     pub fn apply(&mut self, settings: JsValue) -> Result<(), JsValue> {
         let mut settings: cu_world_map_core::ViewSettings =
@@ -328,22 +323,9 @@ impl MapViewer {
         Ok(())
     }
 
-    #[wasm_bindgen(js_name = setFullbright)]
-    pub fn set_fullbright(&mut self, enabled: bool) {
-        self.renderer.set_fullbright(enabled);
-    }
-
-    #[wasm_bindgen(js_name = setLayers)]
-    pub fn set_layers(
-        &mut self,
-        backgrounds: bool,
-        liquids: bool,
-        world: bool,
-        player: bool,
-        scene: bool,
-    ) {
-        self.renderer
-            .set_layers(backgrounds, liquids, world, player, scene);
+    #[wasm_bindgen(js_name = "setLayers")]
+    pub fn set_layers(&mut self, world: bool, player: bool, scene: bool) {
+        self.renderer.set_layers(world, player, scene);
     }
 
     #[wasm_bindgen(js_name = lightingAvailable)]

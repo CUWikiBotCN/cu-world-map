@@ -62,6 +62,15 @@ pub enum ObserverMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/generated/")]
+pub enum ObjectSource {
+    All,
+    HostSynced,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/generated/")]
 pub enum Minification {
     Smooth,
     Pixel,
@@ -143,6 +152,8 @@ pub struct ViewSettings {
     pub wwmr: WwmrMode,
     pub inactive_objects: InactiveObjects,
     pub other_players: bool,
+    pub object_source: ObjectSource,
+    pub host_synced_overlay: bool,
     pub observer: ObserverMode,
     pub terrain: bool,
     pub background_walls: bool,
@@ -169,6 +180,8 @@ impl Default for ViewSettings {
             wwmr: WwmrMode::Native,
             inactive_objects: InactiveObjects::AsGame,
             other_players: true,
+            object_source: ObjectSource::All,
+            host_synced_overlay: false,
             observer: ObserverMode::Auto,
             terrain: true,
             background_walls: true,
@@ -221,6 +234,8 @@ mod tests {
         assert!(!settings.post.bloom_intensity.is_nan());
         assert_eq!(settings.post.posterize_steps, None);
         assert!(settings.show_player_names);
+        assert_eq!(settings.object_source, ObjectSource::All);
+        assert!(!settings.host_synced_overlay);
         assert!(settings.group_visible("anything"));
         assert!(settings.type_visible("anything"));
     }
@@ -247,10 +262,20 @@ mod tests {
     }
 
     #[test]
+    fn defaults_match_shared_fixture() {
+        let fixture: ViewSettings =
+            serde_json::from_str(include_str!("../../../fixtures/view-settings.default.json"))
+                .expect("settings fixture parses");
+        assert_eq!(fixture, ViewSettings::default());
+    }
+
+    #[test]
     fn serializes_to_camel_case() {
         let json = serde_json::to_value(ViewSettings::default()).expect("settings serialize");
         assert_eq!(json["ambientBoost"], 0.0);
         assert_eq!(json["post"]["posterizeSteps"], serde_json::Value::Null);
         assert_eq!(json["showPlayerNames"], true);
+        assert_eq!(json["objectSource"], "all");
+        assert_eq!(json["hostSyncedOverlay"], false);
     }
 }

@@ -1877,16 +1877,7 @@ impl Renderer {
             .pick(world_x, world_y, &visible_types, &visible_objects)
     }
 
-    pub fn set_layers(
-        &mut self,
-        backgrounds: bool,
-        liquids: bool,
-        world: bool,
-        player: bool,
-        scene: bool,
-    ) {
-        self.show_backgrounds = backgrounds;
-        self.show_liquids = liquids;
+    pub fn set_layers(&mut self, world: bool, player: bool, scene: bool) {
         self.category_mask = u32::from(world) | (u32::from(player) << 1) | (u32::from(scene) << 2);
     }
 

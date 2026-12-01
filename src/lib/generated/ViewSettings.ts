@@ -4,12 +4,13 @@ import type { InactiveObjects } from "./InactiveObjects";
 import type { LightingMode } from "./LightingMode";
 import type { LiquidSettings } from "./LiquidSettings";
 import type { Minification } from "./Minification";
+import type { ObjectSource } from "./ObjectSource";
 import type { ObserverMode } from "./ObserverMode";
 import type { PostSettings } from "./PostSettings";
 import type { WallholeMode } from "./WallholeMode";
 import type { WwmrMode } from "./WwmrMode";
 
-export type ViewSettings = { lighting: LightingMode, ambientBoost: number, lightIntensity: number, post: PostSettings, liquids: LiquidSettings, wallhole: WallholeMode, wwmr: WwmrMode, inactiveObjects: InactiveObjects, otherPlayers: boolean, observer: ObserverMode, terrain: boolean, backgroundWalls: boolean, lights: boolean, 
+export type ViewSettings = { lighting: LightingMode, ambientBoost: number, lightIntensity: number, post: PostSettings, liquids: LiquidSettings, wallhole: WallholeMode, wwmr: WwmrMode, inactiveObjects: InactiveObjects, otherPlayers: boolean, objectSource: ObjectSource, hostSyncedOverlay: boolean, observer: ObserverMode, terrain: boolean, backgroundWalls: boolean, lights: boolean, 
 /**
  * Group id -> visible. Missing keys are visible.
  */
