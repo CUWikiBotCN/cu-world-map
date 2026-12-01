@@ -116,6 +116,8 @@ pub struct Scene {
     pub backgrounds: Vec<Instance>,
     pub wallholes: Option<WallHoles>,
     pub below: Vec<Instance>,
+    /// Ends of the sorted `below` ranges drawn before chunk backgrounds and before wallholes.
+    pub below_wall_splits: [u32; 2],
     pub above: Vec<Instance>,
     pub block_sort: (i64, i64),
     pub liquid_sort: (i64, i64),
@@ -1125,6 +1127,7 @@ fn build_scene_inner(
     wallhole_records.sort_by_key(|item| (item.key, item.tie));
     below.sort_by_key(|item| (item.key, item.tie));
     above.sort_by_key(|item| (item.key, item.tie));
+    let below_wall_splits = below_wall_splits(&below, &backgrounds, &wallhole_records);
 
     timer.mark("tilemaps_sort");
     let records_by_index: HashMap<u32, &ObjectRecord> = objects
@@ -1309,6 +1312,7 @@ fn build_scene_inner(
         backgrounds,
         wallholes,
         below,
+        below_wall_splits,
         above,
         block_sort,
         liquid_sort,
@@ -1348,6 +1352,23 @@ struct WallHoleRecord {
     key: (i64, i64),
     tie: u64,
     hole: WallHole,
+}
+
+fn below_wall_splits(
+    below: &[SortedInstance],
+    backgrounds: &[SortedInstance],
+    wallholes: &[WallHoleRecord],
+) -> [u32; 2] {
+    let Some(hole) = wallholes.first() else {
+        return [0, 0];
+    };
+    // Keep the wall draws batched, but don't let earlier sprites cover either batch.
+    let before_holes = below.partition_point(|item| (item.key, item.tie) < (hole.key, hole.tie));
+    let before_backgrounds = backgrounds.first().map_or(0, |background| {
+        below[..before_holes]
+            .partition_point(|item| (item.key, item.tie) < (background.key, background.tie))
+    });
+    [before_backgrounds as u32, before_holes as u32]
 }
 
 #[derive(Clone, Copy)]
@@ -2869,6 +2890,29 @@ mod tests {
     use cu_world_map_core::ViewSettings;
 
     const SYNTHETIC: &[u8] = include_bytes!("../../../fixtures/synthetic.cuwe.zip");
+
+    #[test]
+    fn wall_layers_draw_behind_later_objects_but_in_front_of_the_backdrop() {
+        let sprite = |key, tie| SortedInstance {
+            key,
+            tie,
+            instance: Instance::default(),
+        };
+        let below = [
+            sprite((-1, 0), 1), // Back layer, even though its order is numerically higher.
+            sprite((0, -9500), 2),
+            sprite((0, -9000), 4), // Same order as the hole, but later in the tie break.
+        ];
+        let backgrounds = [sprite((0, -9999), 0)];
+        let holes = [WallHoleRecord {
+            key: (0, -9000),
+            tie: 3,
+            hole: WallHole::zeroed(),
+        }];
+        assert_eq!(below_wall_splits(&below, &backgrounds, &holes), [1, 2]);
+        assert_eq!(below_wall_splits(&below, &[], &holes), [0, 2]);
+        assert_eq!(below_wall_splits(&below, &backgrounds, &[]), [0, 0]);
+    }
 
     #[test]
     fn flat_wallhole_tint_multiplies_before_srgb_conversion() {

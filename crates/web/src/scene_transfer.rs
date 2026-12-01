@@ -49,6 +49,7 @@ struct Header<'a> {
     backgrounds: BufferId,
     wallholes: Option<WallHolesHeader>,
     below: BufferId,
+    below_wall_splits: [u32; 2],
     above: BufferId,
     block_sort: (i64, i64),
     liquid_sort: (i64, i64),
@@ -82,6 +83,7 @@ pub(crate) fn pack(scene: &Scene, viewer: ViewerMetadata) -> Result<Array, JsVal
         backgrounds,
         wallholes,
         below,
+        below_wall_splits,
         above,
         block_sort,
         liquid_sort,
@@ -117,6 +119,7 @@ pub(crate) fn pack(scene: &Scene, viewer: ViewerMetadata) -> Result<Array, JsVal
             .as_ref()
             .map(|value| WallHolesHeader::pack(value, &buffers)),
         below: buffers.write(below),
+        below_wall_splits: *below_wall_splits,
         above: buffers.write(above),
         block_sort: *block_sort,
         liquid_sort: *liquid_sort,
@@ -177,6 +180,7 @@ pub(crate) fn unpack(header: JsValue, buffers: Array) -> Result<(Scene, ViewerMe
             .map(|value| value.unpack(&buffers))
             .transpose()?,
         below: buffers.read(header.below)?,
+        below_wall_splits: header.below_wall_splits,
         above: buffers.read(header.above)?,
         block_sort: header.block_sort,
         liquid_sort: header.liquid_sort,

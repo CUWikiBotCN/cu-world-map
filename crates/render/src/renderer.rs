@@ -153,6 +153,7 @@ pub struct Renderer {
     wallhole_mode: WallholeMode,
     below: Option<wgpu::Buffer>,
     below_count: u32,
+    below_wall_splits: [u32; 2],
     above: Option<wgpu::Buffer>,
     above_count: u32,
     background: wgpu::Color,
@@ -1788,6 +1789,7 @@ impl Renderer {
             wallhole_mode: WallholeMode::Viewport,
             below,
             below_count: scene.below.len() as u32,
+            below_wall_splits: scene.below_wall_splits,
             above,
             above_count: scene.above.len() as u32,
             background: export_background,
@@ -1987,11 +1989,17 @@ impl Renderer {
                 self.bind_map(pass, light_group);
                 pass.set_vertex_buffer(0, self.backdrop.slice(..));
                 pass.draw(0..6, 0..1);
+                draw_buffer(pass, self.below.as_ref(), 0..self.below_wall_splits[0]);
             }
             MapLayer::ChunkBackgrounds => {
                 if self.show_backgrounds {
-                    draw_buffer(pass, self.backgrounds.as_ref(), self.background_count);
+                    draw_buffer(pass, self.backgrounds.as_ref(), 0..self.background_count);
                 }
+                draw_buffer(
+                    pass,
+                    self.below.as_ref(),
+                    self.below_wall_splits[0]..self.below_wall_splits[1],
+                );
             }
             MapLayer::Wallhole => {
                 let Some(wallholes) = &self.wallholes else {
@@ -2002,18 +2010,22 @@ impl Renderer {
                     WallholeMode::Layer => &wallholes.layer_pipeline,
                     WallholeMode::Flat => {
                         self.bind_map(pass, light_group);
-                        draw_buffer(pass, Some(&wallholes.flat_instances), wallholes.count);
+                        draw_buffer(pass, Some(&wallholes.flat_instances), 0..wallholes.count);
                         return;
                     }
                 };
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, self.atlas_bind_group(), &[]);
                 pass.set_bind_group(1, &wallholes.bind_group, &[]);
-                draw_buffer(pass, Some(&wallholes.sky_instances), wallholes.count);
+                draw_buffer(pass, Some(&wallholes.sky_instances), 0..wallholes.count);
                 self.bind_map(pass, light_group);
             }
             MapLayer::BelowObjects => {
-                draw_buffer(pass, self.below.as_ref(), self.below_count);
+                draw_buffer(
+                    pass,
+                    self.below.as_ref(),
+                    self.below_wall_splits[1]..self.below_count,
+                );
             }
             MapLayer::LiquidBelow => {
                 if self.show_liquids {
@@ -2031,7 +2043,7 @@ impl Renderer {
                 }
             }
             MapLayer::AboveObjects => {
-                draw_buffer(pass, self.above.as_ref(), self.above_count);
+                draw_buffer(pass, self.above.as_ref(), 0..self.above_count);
             }
             MapLayer::VolumeLights => {
                 if lighting && self.volume_count > 0 {
@@ -3103,15 +3115,19 @@ fn upload_light_instances(
     )
 }
 
-fn draw_buffer(pass: &mut wgpu::RenderPass<'_>, buffer: Option<&wgpu::Buffer>, count: u32) {
+fn draw_buffer(
+    pass: &mut wgpu::RenderPass<'_>,
+    buffer: Option<&wgpu::Buffer>,
+    instances: std::ops::Range<u32>,
+) {
     let Some(buffer) = buffer else {
         return;
     };
-    if count == 0 {
+    if instances.is_empty() {
         return;
     }
     pass.set_vertex_buffer(0, buffer.slice(..));
-    pass.draw(0..6, 0..count);
+    pass.draw(0..6, instances);
 }
 
 fn draw_chunk_blocks(pass: &mut wgpu::RenderPass<'_>, chunks: &[&ChunkGpu]) {
