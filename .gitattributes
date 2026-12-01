@@ -1,0 +1,5 @@
+# Keep tracked text files LF in every checkout; Windows autocrlf must not rewrite them.
+* text=auto eol=lf
+
+*.png binary
+*.zip binary
