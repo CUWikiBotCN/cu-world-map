@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 
 use crate::archive::ExportArchive;
-use crate::document::{Document, DocumentError, SummaryInputs};
+use crate::document::{Document, DocumentError, MapSync, SummaryInputs, SyncFile, SyncRegion};
 use crate::error::ExportError;
-use crate::model::{CameraState, Exporter, GameInfo, Layer, RenderState, WorldSize};
+use crate::model::{CameraState, Exporter, GameInfo, Layer, Multiplayer, RenderState, WorldSize};
 
 /// Metadata shown by the viewer before any pixel is drawn.
 #[derive(Debug, Clone, Serialize)]
@@ -21,6 +21,9 @@ pub struct ExportSummary {
     pub counts: Counts,
     pub files: FileSummary,
     pub render: RenderSummary,
+    pub multiplayer: Option<Multiplayer>,
+    pub sync: Option<SyncSummary>,
+    pub has_mods: bool,
     pub warnings: Vec<String>,
 }
 
@@ -60,6 +63,59 @@ pub struct RenderSummary {
     pub screen_passes: bool,
     pub extra_sprites: bool,
     pub notes: Vec<String>,
+}
+
+/// Sync metadata for the Inspector; the per-chunk timestamps stay in the document.
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncSummary {
+    pub role: String,
+    pub sync_chunk_tiles: u32,
+    pub grid: [u32; 2],
+    pub log: String,
+    pub region_now: SyncRegion,
+    pub map_sync: Option<MapSyncSummary>,
+}
+
+impl From<&SyncFile> for SyncSummary {
+    fn from(sync: &SyncFile) -> Self {
+        Self {
+            role: sync.role.clone(),
+            sync_chunk_tiles: sync.sync_chunk_tiles,
+            grid: sync.grid,
+            log: sync.tiles.log.clone(),
+            region_now: sync.tiles.region_now,
+            map_sync: sync.tiles.map_sync.as_ref().map(MapSyncSummary::from),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MapSyncSummary {
+    pub version: String,
+    pub state: String,
+    pub regions_requested: u32,
+    pub chunks_received: u32,
+    pub confirmed_chunks: usize,
+    pub lookups_missing: Vec<String>,
+}
+
+impl From<&MapSync> for MapSyncSummary {
+    fn from(map_sync: &MapSync) -> Self {
+        Self {
+            version: map_sync.version.clone(),
+            state: map_sync.state.clone(),
+            regions_requested: map_sync.regions_requested,
+            chunks_received: map_sync.chunks_received,
+            confirmed_chunks: map_sync
+                .confirmed_seconds_ago
+                .iter()
+                .flatten()
+                .flatten()
+                .filter(|time| time.is_some())
+                .count(),
+            lookups_missing: map_sync.lookups_missing.clone(),
+        }
+    }
 }
 
 pub(crate) fn build_summary(
@@ -197,6 +253,9 @@ pub(crate) fn build_summary(
     }
 
     let render = summarize_render(world.render.as_ref());
+    let sync = entry(&document.sync, "sync.json", false, &mut warnings)
+        .and_then(Option::as_ref)
+        .map(SyncSummary::from);
 
     ExportSummary {
         format: manifest.format.clone(),
@@ -210,6 +269,9 @@ pub(crate) fn build_summary(
         counts,
         files: file_summary,
         render,
+        multiplayer: world.multiplayer.clone(),
+        sync,
+        has_mods: archive.contains("mods.json"),
         warnings: deduplicate(warnings),
     }
 }

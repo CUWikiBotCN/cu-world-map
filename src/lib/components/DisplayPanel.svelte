@@ -1,5 +1,7 @@
 <script lang="ts">
 import type { ViewerStats } from '../../types'
+import type { WallholeMode } from '../generated/WallholeMode'
+import type { WwmrMode } from '../generated/WwmrMode'
 import {
   applyPreset,
   PRESET_LABELS,
@@ -393,6 +395,35 @@ function parseColor(value: string): [number, number, number] {
           >
             <option value="game">{zh.display.advanced.gameShading}</option>
             <option value="flat">{zh.display.advanced.flatShading}</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>{zh.display.advanced.wallhole.label}</span>
+          <select
+            value={viewSettings.wallhole}
+            onchange={(event) =>
+              updateViewSettings((settings) => {
+                settings.wallhole = event.currentTarget.value as WallholeMode
+              })}
+          >
+            <option value="viewport">{zh.display.advanced.wallhole.viewport}</option>
+            <option value="layer">{zh.display.advanced.wallhole.layer}</option>
+            <option value="flat">{zh.display.advanced.wallhole.flat}</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>{zh.display.advanced.wwmr.label}</span>
+          <select
+            value={viewSettings.wwmr}
+            onchange={(event) =>
+              updateViewSettings((settings) => {
+                settings.wwmr = event.currentTarget.value as WwmrMode
+              })}
+          >
+            <option value="native">{zh.display.advanced.wwmr.native}</option>
+            <option value="perPoint">{zh.display.advanced.wwmr.perPoint}</option>
+            <option value="off">{zh.display.advanced.wwmr.off}</option>
           </select>
         </label>
 

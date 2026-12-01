@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -392,6 +392,18 @@ pub struct SyncTiles {
     pub log: String,
     pub region_now: SyncRegion,
     pub checked_seconds_ago: Option<Vec<Vec<Option<f64>>>>,
+    pub map_sync: Option<MapSync>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MapSync {
+    pub version: String,
+    pub state: String,
+    pub regions_requested: u32,
+    pub chunks_received: u32,
+    pub confirmed_seconds_ago: Option<Vec<Vec<Option<f64>>>>,
+    #[serde(default)]
+    pub lookups_missing: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -405,7 +417,7 @@ pub struct SyncFluidRegion {
     pub chunks: SyncRegion,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub struct SyncRegion {
     pub x: i32,
     pub y: i32,

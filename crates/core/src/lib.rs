@@ -26,7 +26,7 @@ pub use settings::{
     BackgroundSettings, InactiveObjects, LightingMode, LiquidSettings, LiquidShading, Minification,
     ObjectSource, ObserverMode, PostSettings, ViewSettings, WallholeMode, WwmrMode,
 };
-pub use summary::{Counts, ExportSummary, FileSummary, RenderSummary};
+pub use summary::{Counts, ExportSummary, FileSummary, MapSyncSummary, RenderSummary, SyncSummary};
 
 #[derive(Debug)]
 pub struct Export {
@@ -84,6 +84,11 @@ impl Export {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Cursor, Write};
+
+    use serde_json::{Value, json};
+    use zip::write::SimpleFileOptions;
+
     use super::*;
 
     const SYNTHETIC: &[u8] = include_bytes!("../../../fixtures/synthetic.cuwe.zip");
@@ -140,6 +145,157 @@ mod tests {
         assert_eq!(summary.files.count, 31);
         assert!(summary.files.uncompressed_bytes > 100_000);
         assert_eq!(summary.camera.as_ref().unwrap().orthographic_size, 12.0);
+        assert!(summary.multiplayer.is_none());
+        assert!(summary.sync.is_none());
+        assert!(!summary.has_mods);
+    }
+
+    #[test]
+    fn summarizes_multiplayer_and_map_sync() {
+        let export = online_export(
+            json!({
+                "version": "5.5.6",
+                "role": "client",
+                "anonymized": false,
+                "players": [
+                    {
+                        "index": 1, "name": "Host", "host": true, "local": false,
+                        "char_type": 3, "position": [-59.5, 506.6], "alive": true,
+                        "body_frozen": true, "future_player_field": 42
+                    },
+                    {"index": 2, "local": true, "alive": false, "body_frozen": false},
+                    {"index": 3, "name": null, "position": null, "body_frozen": null}
+                ],
+                "inactive_by_counts": {
+                    "casualties_together:chunk_sleep": 185,
+                    "casualties_together:cull_world": 1,
+                    "casualties_together:wallhole_zones": 98,
+                    "future_mod:reason": 2
+                },
+                "net_synced_objects": 25,
+                "lookups_missing": ["example_lookup"],
+                "future_multiplayer_field": {}
+            }),
+            Some(json!({
+                "version": "0.1.0",
+                "state": "stopped: no host",
+                "regions_requested": 63,
+                "chunks_received": 912,
+                "confirmed_seconds_ago": [[null, 0.0], [55.2, null]],
+                "lookups_missing": ["example_sync_lookup"],
+                "future_map_sync_field": true
+            })),
+        );
+
+        let summary = serde_json::to_value(export.summary()).unwrap();
+        let mp = &summary["multiplayer"];
+        assert_eq!(mp["role"], "client");
+        assert_eq!(mp["version"], "5.5.6");
+        assert_eq!(mp["anonymized"], false);
+        assert_eq!(
+            mp["players"][0],
+            json!({
+                "index": 1, "name": "Host", "host": true, "local": false, "char_type": 3,
+                "position": [-59.5, 506.6], "alive": true, "body_frozen": true
+            })
+        );
+        assert_eq!(mp["players"][1]["body_frozen"], false);
+        assert!(mp["players"][2]["body_frozen"].is_null());
+        assert_eq!(
+            mp["inactive_by_counts"]["casualties_together:cull_world"],
+            1
+        );
+        assert_eq!(mp["inactive_by_counts"]["future_mod:reason"], 2);
+        assert_eq!(mp["net_synced_objects"], 25);
+        assert_eq!(mp["lookups_missing"], json!(["example_lookup"]));
+
+        let sync = export.document().sync.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(sync.tiles.checked_seconds_ago.as_ref().unwrap()[1][0], None);
+        assert_eq!(sync.fluid.regions[0].player, 2);
+        let map_sync = sync.tiles.map_sync.as_ref().unwrap();
+        assert_eq!(
+            map_sync.confirmed_seconds_ago.as_ref().unwrap()[1],
+            [Some(55.2), None]
+        );
+        assert_eq!(
+            summary["sync"],
+            json!({
+                "role": "client", "sync_chunk_tiles": 32, "grid": [2, 2], "log": "installed",
+                "region_now": {"x": 0, "y": 1, "w": 1, "h": 1},
+                "map_sync": {
+                    "version": "0.1.0", "state": "stopped: no host",
+                    "regions_requested": 63, "chunks_received": 912, "confirmed_chunks": 2,
+                    "lookups_missing": ["example_sync_lookup"]
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn summarizes_legacy_multiplayer_and_sync() {
+        let export = online_export(
+            json!({
+                "role": "client",
+                "players": [{"position_frozen": true}, {}],
+                "chunk_sleep_objects": 197
+            }),
+            None,
+        );
+        let summary = export.summary();
+        let mp = summary.multiplayer.as_ref().unwrap();
+        assert_eq!(mp.players[0].body_frozen, Some(true));
+        assert_eq!(mp.players[1].body_frozen, None);
+        assert!(mp.inactive_by_counts.is_none());
+        assert!(mp.net_synced_objects.is_none());
+        assert!(mp.lookups_missing.is_empty());
+        let sync = summary.sync.as_ref().unwrap();
+        assert_eq!(sync.log, "installed");
+        assert!(sync.map_sync.is_none());
+    }
+
+    #[test]
+    fn summarizes_disabled_map_sync_without_confirmations() {
+        let export = online_export(
+            Value::Null,
+            Some(json!({
+                "version": "0.1.0", "state": "off", "regions_requested": 0,
+                "chunks_received": 0, "confirmed_seconds_ago": null
+            })),
+        );
+        let summary = export.summary();
+        assert!(summary.multiplayer.is_none());
+        let map_sync = summary.sync.as_ref().unwrap().map_sync.as_ref().unwrap();
+        assert_eq!(map_sync.state, "off");
+        assert_eq!(map_sync.confirmed_chunks, 0);
+    }
+
+    fn online_export(multiplayer: Value, map_sync: Option<Value>) -> Export {
+        let baseline = Export::open_zip(SYNTHETIC).unwrap();
+        let manifest = baseline.read_file("manifest.json").unwrap();
+        let mut world: Value =
+            serde_json::from_slice(&baseline.read_file("world.json").unwrap()).unwrap();
+        world["multiplayer"] = multiplayer;
+        let mut sync = json!({
+            "role": "client", "sync_chunk_tiles": 32, "grid": [2, 2],
+            "tiles": {
+                "log": "installed", "region_now": {"x": 0, "y": 1, "w": 1, "h": 1},
+                "checked_seconds_ago": [[null, 2.0], [null, 3.0]]
+            },
+            "fluid": {"regions": [{"player": 2, "chunks": {"x": 0, "y": 0, "w": 1, "h": 1}}]}
+        });
+        if let Some(map_sync) = map_sync {
+            sync["tiles"]["map_sync"] = map_sync;
+        }
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in [
+            ("manifest.json", manifest),
+            ("world.json", serde_json::to_vec(&world).unwrap()),
+            ("sync.json", serde_json::to_vec(&sync).unwrap()),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(&bytes).unwrap();
+        }
+        Export::open_zip(&zip.finish().unwrap().into_inner()).unwrap()
     }
 
     #[test]

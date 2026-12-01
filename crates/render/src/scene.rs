@@ -151,6 +151,7 @@ pub struct WwmrLight {
     pub height: u32,
     pub pixels: Vec<u8>,
     pub origin: [f32; 2],
+    pub per_point_origin: [f32; 2],
     pub inv_size: [f32; 2],
     pub color: [f32; 3],
 }
@@ -173,6 +174,20 @@ pub struct WallHole {
     pub top: [f32; 4],
     pub ground: [f32; 4],
     pub center: [f32; 2],
+}
+
+impl WallHole {
+    pub(crate) fn flat_instance(&self) -> Instance {
+        let tint = std::array::from_fn(|i| self.tint[i] * self.top[i]);
+        // Wallholes have their own draw layer and do not use object visibility.
+        Instance {
+            color: tint.map_rgb(srgb_to_linear),
+            flags: self.instance.flags & (FLAG_LIT | FLAG_TILED),
+            type_id: 0,
+            object_id: 0,
+            ..self.instance
+        }
+    }
 }
 
 pub struct ChunkInstances {
@@ -2403,15 +2418,17 @@ fn build_wwmr(
             ];
             let color = component.color.unwrap_or([1.0, 1.0, 1.0, 1.0]);
             let intensity = component.intensity.unwrap_or(1.0);
+            let pivot_world = pivot.map(|pixel| pixel / info.pixels_per_unit);
             let origin = [
-                anchor[0] * 0.74 - pivot[0] / info.pixels_per_unit,
-                anchor[1] * 0.74 - pivot[1] / info.pixels_per_unit,
+                anchor[0] * 0.74 - pivot_world[0],
+                anchor[1] * 0.74 - pivot_world[1],
             ];
             return Ok(Some(WwmrLight {
                 width,
                 height,
                 pixels: image.into_raw(),
                 origin,
+                per_point_origin: pivot_world.map(|axis| -axis),
                 inv_size: [
                     info.pixels_per_unit / width as f32,
                     info.pixels_per_unit / height as f32,
@@ -2478,8 +2495,8 @@ fn build_wallhole_sky(
                 let ux = 0.5 + (x as f32 + 0.5 - center[0]) / 640.0;
                 let uy = 0.5 - (y as f32 + 0.5 - center[1]) / 360.0;
                 let color = wallhole_sky(
-                    ux,
-                    uy,
+                    [ux, uy],
+                    16.0 / 9.0,
                     record.hole.top,
                     record.hole.ground,
                     ground,
@@ -2586,8 +2603,8 @@ fn value_noise(x: f32, y: f32, scale: f32) -> f32 {
 }
 
 fn wallhole_sky(
-    ux: f32,
-    uy: f32,
+    [ux, uy]: [f32; 2],
+    aspect: f32,
     top: [f32; 4],
     ground_color: [f32; 4],
     ground: &[u8],
@@ -2619,7 +2636,7 @@ fn wallhole_sky(
             color[channel] += (value - color[channel]) * alpha;
         }
     }
-    let px = (ux * 2.0 - 1.0) * 1.7777778 + 0.7;
+    let px = (ux * 2.0 - 1.0) * aspect + 0.7;
     let py = ((1.0 - uy) * 2.0 - 1.0) - 0.5;
     let t = (((px * px + py * py).sqrt() - 0.05) * 20.0).clamp(0.0, 1.0);
     let t = t * t * (3.0 - 2.0 * t);
@@ -2852,6 +2869,25 @@ mod tests {
     use cu_world_map_core::ViewSettings;
 
     const SYNTHETIC: &[u8] = include_bytes!("../../../fixtures/synthetic.cuwe.zip");
+
+    #[test]
+    fn flat_wallhole_tint_multiplies_before_srgb_conversion() {
+        let hole = WallHole {
+            instance: Instance {
+                flags: FLAG_LIT,
+                ..Instance::default()
+            },
+            tint: [0.5, 1.0, 0.25, 0.75],
+            top: [0.5, 0.5, 0.0, 0.5],
+            ..WallHole::zeroed()
+        };
+        let flat = hole.flat_instance();
+        assert!((flat.color[0] - 0.050_876).abs() < 1e-6);
+        assert!((flat.color[1] - 0.214_041).abs() < 1e-6);
+        assert_eq!(flat.color[2], 0.0);
+        assert_eq!(flat.color[3], 0.375);
+        assert_eq!(flat.flags, FLAG_LIT);
+    }
 
     #[test]
     fn builds_the_synthetic_scene() {

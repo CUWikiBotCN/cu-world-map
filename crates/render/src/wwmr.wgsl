@@ -1,6 +1,7 @@
 struct WwmrUniforms {
     light_rect: vec4<f32>,
-    origin: vec4<f32>,
+    origin: vec2<f32>,
+    scale: f32,
     inv_size: vec4<f32>,
     color: vec4<f32>,
 };
@@ -34,7 +35,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         mix(wwmr.light_rect.x, wwmr.light_rect.z, in.uv.x),
         mix(wwmr.light_rect.y, wwmr.light_rect.w, 1.0 - in.uv.y),
     );
-    let local = (world - wwmr.origin.xy) * wwmr.inv_size.xy;
+    let local = (world * wwmr.scale - wwmr.origin) * wwmr.inv_size.xy;
     let coordinate = vec2<f32>(local.x, 1.0 - local.y);
     let cookie = textureSample(cookie_texture, cookie_sampler, coordinate).rgb;
     return vec4<f32>(cookie * wwmr.color.rgb, 0.0);

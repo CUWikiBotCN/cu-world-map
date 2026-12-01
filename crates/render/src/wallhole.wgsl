@@ -9,7 +9,7 @@ struct Uniforms {
 @group(0) @binding(2) var mask_sampler: sampler;
 
 @group(1) @binding(0) var ground_texture: texture_2d<f32>;
-@group(1) @binding(1) var ground_sampler: sampler;
+@group(1) @binding(1) var<uniform> layer_uv_scale: vec2<f32>;
 @group(1) @binding(2) var sky_texture: texture_2d<f32>;
 @group(1) @binding(3) var sky_sampler: sampler;
 
@@ -99,4 +99,35 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         discard;
     }
     return vec4<f32>(sky.rgb * to_linear(in.tint.rgb), sky.a * in.tint.a);
+}
+
+// Same sRGB gradient, noise, horizon and moon as the CPU viewport bake.
+fn wallhole_sky(uv: vec2<f32>, aspect: f32, top: vec3<f32>, ground: vec3<f32>) -> vec3<f32> {
+    let height = 1.0 - clamp(uv.y, 0.0, 1.0);
+    let weight = height * height;
+    let ny = 1.0 - uv.y;
+    let noise = value_noise(uv.x, ny, 37.5) * 0.125
+        + value_noise(uv.x, ny, 18.75) * 0.25
+        + value_noise(uv.x, ny, 9.375) * 0.5;
+    let shaped = (noise * 0.64 - 0.217638) * 1.25 + 0.217638;
+    var color = ground + weight * (top - ground) + vec3<f32>(shaped * weight);
+    let size = vec2<f32>(textureDimensions(ground_texture));
+    let coord = vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - vec2<f32>(1.0)));
+    let horizon = textureLoad(ground_texture, coord, 0);
+    color += (horizon.rgb - color) * horizon.a;
+    let moon = vec2<f32>((uv.x * 2.0 - 1.0) * aspect + 0.7, (ny * 2.0 - 1.0) - 0.5);
+    let t = clamp((length(moon) - 0.05) * 20.0, 0.0, 1.0);
+    let blend = t * t * (3.0 - 2.0 * t);
+    return clamp(vec3<f32>(1.0) + blend * (color - 1.0), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@fragment
+fn fs_layer(in: VertexOut) -> @location(0) vec4<f32> {
+    let alpha = textureSample(mask_texture, mask_sampler, in.uv).a;
+    if (alpha <= 0.0) {
+        discard;
+    }
+    let uv = vec2<f32>(0.5) + in.world * layer_uv_scale;
+    let sky = wallhole_sky(uv, 1.0, in.top.rgb, in.ground.rgb);
+    return vec4<f32>(to_linear(sky) * to_linear(in.tint.rgb), alpha * in.tint.a);
 }

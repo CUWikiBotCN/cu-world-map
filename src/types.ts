@@ -65,6 +65,45 @@ export interface RenderSummary {
   notes: string[]
 }
 
+export interface MultiplayerPlayer {
+  index?: number
+  name?: string
+  local?: boolean
+  host?: boolean
+  char_type?: number
+  position?: [number, number]
+  alive?: boolean
+  body_frozen?: boolean
+}
+
+export interface MultiplayerSummary {
+  version?: string
+  role?: string
+  anonymized?: boolean
+  players: MultiplayerPlayer[]
+  inactive_by_counts?: Map<string, number>
+  net_synced_objects?: number
+  lookups_missing: string[]
+}
+
+export interface MapSyncSummary {
+  version: string
+  state: string
+  regions_requested: number
+  chunks_received: number
+  confirmed_chunks: number
+  lookups_missing: string[]
+}
+
+export interface SyncSummary {
+  role: string
+  sync_chunk_tiles: number
+  grid: [number, number]
+  log: string
+  region_now: { x: number; y: number; w: number; h: number }
+  map_sync?: MapSyncSummary
+}
+
 export interface ExportSummary {
   format: string
   schema_version: number
@@ -77,6 +116,9 @@ export interface ExportSummary {
   counts: ExportCounts
   files: FileSummary
   render: RenderSummary
+  multiplayer?: MultiplayerSummary
+  sync?: SyncSummary
+  has_mods: boolean
   warnings: string[]
 }
 

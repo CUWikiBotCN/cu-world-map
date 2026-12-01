@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -88,6 +90,33 @@ pub struct World {
     pub fields: Value,
     #[serde(default)]
     pub render: Option<RenderState>,
+    pub multiplayer: Option<Multiplayer>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Multiplayer {
+    pub version: Option<String>,
+    pub role: Option<String>,
+    pub anonymized: Option<bool>,
+    #[serde(default)]
+    pub players: Vec<MultiplayerPlayer>,
+    pub inactive_by_counts: Option<BTreeMap<String, u32>>,
+    pub net_synced_objects: Option<u32>,
+    #[serde(default)]
+    pub lookups_missing: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MultiplayerPlayer {
+    pub index: Option<u32>,
+    pub name: Option<String>,
+    pub local: Option<bool>,
+    pub host: Option<bool>,
+    pub char_type: Option<i32>,
+    pub position: Option<[f64; 2]>,
+    pub alive: Option<bool>,
+    #[serde(alias = "position_frozen")]
+    pub body_frozen: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

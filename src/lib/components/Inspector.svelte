@@ -1,6 +1,7 @@
 <script lang="ts">
 import type { ExportSummary, PickResult, ViewerStats } from '../../types'
 import { formatBytes, formatCount, formatTimestamp } from '../format'
+import { updateViewSettings, viewSettings } from '../stores/view-settings.svelte'
 import { zh } from '../strings/zh'
 
 let {
@@ -23,10 +24,18 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'online', label: zh.inspector.tabs.online },
 ]
 
-let tab = $state<Tab>('layer')
+const { online } = zh.inspector
+let selectedTab = $state<Tab>('layer')
+const multiplayer = $derived(summary.multiplayer)
+const sync = $derived(summary.sync)
+const showOnline = $derived(multiplayer != null || sync != null || summary.has_mods)
+const tab = $derived(selectedTab === 'online' && !showOnline ? 'layer' : selectedTab)
+const inactiveRows = $derived(Array.from(multiplayer?.inactive_by_counts ?? []))
+const inactiveTotal = $derived(inactiveRows.reduce((total, [, count]) => total + count, 0))
+const unknown = '—'
 
 $effect(() => {
-  if (selection) tab = 'selection'
+  if (selection) selectedTab = 'selection'
 })
 
 function layerKind(s: ExportSummary): string {
@@ -38,6 +47,61 @@ function cameraLabel(s: ExportSummary): string {
   const [x, y] = s.camera.position
   return `${x.toFixed(1)}, ${y.toFixed(1)} · ${s.camera.orthographic_size.toFixed(1)}`
 }
+
+function roleLabel(role: string | undefined): string {
+  switch (role) {
+    case 'host':
+      return online.host
+    case 'client':
+      return online.client
+    case 'dedicated':
+    case 'dedicated_server':
+      return online.dedicatedServer
+    case 'offline':
+      return online.offline
+    default:
+      return role ?? unknown
+  }
+}
+
+function inactiveLabel(reason: string): string {
+  switch (reason.replace(/^casualties_together:/, '')) {
+    case 'chunk_sleep':
+      return online.chunkSleep
+    case 'cull_world':
+      return online.cullWorld
+    case 'wallhole_zones':
+      return online.wallholeZones
+    default:
+      return reason
+  }
+}
+
+function syncStatus(state: string): string {
+  const colon = state.indexOf(':')
+  const code = colon < 0 ? state : state.slice(0, colon)
+  switch (code) {
+    case 'off':
+      return online.off
+    case 'waiting':
+      return online.waiting
+    case 'running':
+      return online.running
+    case 'idle':
+      return online.idle
+    case 'installed':
+      return online.installed
+    case 'missing':
+      return online.missing
+    case 'stopped':
+    case 'failed': {
+      const label = code === 'stopped' ? online.stopped : online.failed
+      return colon < 0 ? label : `${label}：${state.slice(colon + 1).trimStart()}`
+    }
+    default:
+      return state
+  }
+}
 </script>
 
 <aside class="inspector" aria-label={zh.inspector.panelLabel}>
@@ -47,12 +111,12 @@ function cameraLabel(s: ExportSummary): string {
   </header>
 
   <nav aria-label={zh.inspector.tabsLabel}>
-    {#each TABS as item (item.id)}
+    {#each TABS.filter((item) => item.id !== 'online' || showOnline) as item (item.id)}
       <button
         type="button"
         class:active={tab === item.id}
         aria-pressed={tab === item.id}
-        onclick={() => (tab = item.id)}>{item.label}</button
+        onclick={() => (selectedTab = item.id)}>{item.label}</button
       >
     {/each}
   </nav>
@@ -86,7 +150,7 @@ function cameraLabel(s: ExportSummary): string {
         {/if}
       </dl>
       {#if summary.warnings.length}
-        <button type="button" class="warn" onclick={() => (tab = 'data')}>
+        <button type="button" class="warn" onclick={() => (selectedTab = 'data')}>
           {summary.warnings.length} {zh.summary.warningCountSuffix}
         </button>
       {/if}
@@ -163,16 +227,119 @@ function cameraLabel(s: ExportSummary): string {
         </ul>
       {/if}
     {:else}
-      <p class="hint">{zh.inspector.missingOnlineFields}</p>
-      <dl>
-        <dt>{zh.summary.counts.objects}</dt>
-        <dd>{formatCount(summary.counts.objects)}</dd>
-        <dt>{zh.summary.counts.paletteTiles}</dt>
-        <dd>{formatCount(summary.counts.palette_tiles)}</dd>
-        <dt>{zh.summary.counts.materials}</dt>
-        <dd>{formatCount(summary.counts.materials)}</dd>
-      </dl>
-      <p class="hint">{zh.inspector.onlineFieldsHint}</p>
+      {#if multiplayer}
+        <h3>{online.identity}</h3>
+        <dl>
+          <dt>{online.role}</dt>
+          <dd>{roleLabel(multiplayer.role)}</dd>
+          <dt>{online.togetherVersion}</dt>
+          <dd>{multiplayer.version ?? unknown}</dd>
+          <dt>{online.anonymized}</dt>
+          <dd>{multiplayer.anonymized == null ? unknown : multiplayer.anonymized ? online.yes : online.no}</dd>
+          <dt>{online.playerCount}</dt>
+          <dd>{formatCount(multiplayer.players.length)}</dd>
+          <dt>{online.netSyncedObjects}</dt>
+          <dd>{multiplayer.net_synced_objects == null ? unknown : formatCount(multiplayer.net_synced_objects)}</dd>
+          <dt>{online.lookupsMissing}</dt>
+          <dd title={multiplayer.lookups_missing.join(', ')}>{formatCount(multiplayer.lookups_missing.length)}</dd>
+          {#each inactiveRows as [reason, count] (reason)}
+            <dt>{inactiveLabel(reason)}</dt>
+            <dd>{formatCount(count)}</dd>
+          {/each}
+        </dl>
+        {#if multiplayer.inactive_by_counts != null}
+          <p class="hint">{online.inactiveHint(formatCount(inactiveTotal))}</p>
+        {/if}
+
+        {#if multiplayer.players.length}
+          <h3>{online.player}</h3>
+          {#if !multiplayer.anonymized}
+            <label class="name-setting">
+              <input
+                type="checkbox"
+                checked={viewSettings.showPlayerNames}
+                onchange={(event) => updateViewSettings((settings) => {
+                  settings.showPlayerNames = event.currentTarget.checked
+                })}
+              />
+              {online.showPlayerNames}
+            </label>
+            {#if !viewSettings.showPlayerNames}
+              <p class="hint">{online.playerNamesHint}</p>
+            {/if}
+          {/if}
+          <table class="players" aria-label={online.player}>
+            <thead>
+              <tr>
+                <th scope="col">#</th>
+                <th scope="col">{online.player}</th>
+                <th scope="col">{online.charType}</th>
+                <th scope="col">{online.position}</th>
+                <th scope="col">{online.alive}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each multiplayer.players as player, i}
+                {@const index = player.index ?? i + 1}
+                {@const alias = `Player ${index}`}
+                <tr>
+                  <td>{index}</td>
+                  <td class="player-name">
+                    {viewSettings.showPlayerNames ? (player.name ?? alias) : alias}
+                    {#if player.local}<span class="badge">{online.local}</span>{/if}
+                    {#if player.host}<span class="badge">{online.host}</span>{/if}
+                    {#if player.body_frozen}
+                      <span class="badge" title={online.bodyFrozenHint}>{online.bodyFrozen}</span>
+                    {/if}
+                  </td>
+                  <td>{player.char_type ?? unknown}</td>
+                  <td>{player.position ? `${player.position[0].toFixed(1)}, ${player.position[1].toFixed(1)}` : unknown}</td>
+                  <td>{player.alive == null ? unknown : player.alive ? online.alive : online.dead}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        {/if}
+      {/if}
+
+      {#if summary.has_mods}
+        <h3>{online.mods}</h3>
+        <p class="hint">{online.modFilePresent}</p>
+      {/if}
+
+      {#if sync}
+        <h3>{online.sync}</h3>
+        <dl>
+          <dt>{online.role}</dt>
+          <dd>{roleLabel(sync.role)}</dd>
+          <dt>{online.syncChunkTiles}</dt>
+          <dd>{sync.sync_chunk_tiles} {zh.map.tileUnit}</dd>
+          <dt>{online.grid}</dt>
+          <dd>{sync.grid[0]} × {sync.grid[1]}</dd>
+          <dt>{online.log}</dt>
+          <dd>{syncStatus(sync.log)}</dd>
+          <dt>{online.regionNow}</dt>
+          <dd>({sync.region_now.x}, {sync.region_now.y}) · {sync.region_now.w} × {sync.region_now.h}</dd>
+        </dl>
+        {#if sync.map_sync}
+          {@const helper = sync.map_sync}
+          <h3>{online.mapSync}</h3>
+          <dl>
+            <dt>{online.version}</dt>
+            <dd>{helper.version}</dd>
+            <dt>{online.status}</dt>
+            <dd>{syncStatus(helper.state)}</dd>
+            <dt>{online.regionsRequested}</dt>
+            <dd>{formatCount(helper.regions_requested)}</dd>
+            <dt>{online.chunksReceived}</dt>
+            <dd>{formatCount(helper.chunks_received)}</dd>
+            <dt>{online.confirmedChunks}</dt>
+            <dd>{formatCount(helper.confirmed_chunks)}</dd>
+          </dl>
+        {/if}
+      {:else if multiplayer?.role === 'host'}
+        <p class="hint">{online.hostSyncHint}</p>
+      {/if}
     {/if}
   </div>
 </aside>
@@ -280,6 +447,46 @@ function cameraLabel(s: ExportSummary): string {
     text-align: right;
     font-family: ui-monospace, 'Cascadia Code', monospace;
     overflow-wrap: anywhere;
+  }
+
+  .name-setting {
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    margin-bottom: 0.4rem;
+    font-size: 0.8rem;
+  }
+
+  .players {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.75rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .players th,
+  .players td {
+    padding: 0.25rem;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .players th {
+    font-weight: normal;
+    color: var(--muted);
+  }
+
+  .player-name {
+    overflow-wrap: anywhere;
+  }
+
+  .badge {
+    display: inline-block;
+    padding: 0 0.25rem;
+    border-radius: 4px;
+    color: var(--accent);
+    background: var(--accent-dim);
   }
 
   .hint {

@@ -626,6 +626,7 @@ struct WwmrHeader {
     height: u32,
     pixels: BufferId,
     origin: [f32; 2],
+    per_point_origin: [f32; 2],
     inv_size: [f32; 2],
     color: [f32; 3],
 }
@@ -637,6 +638,7 @@ impl WwmrHeader {
             height,
             pixels,
             origin,
+            per_point_origin,
             inv_size,
             color,
         } = value;
@@ -645,6 +647,7 @@ impl WwmrHeader {
             height: *height,
             pixels: buffers.write(pixels),
             origin: *origin,
+            per_point_origin: *per_point_origin,
             inv_size: *inv_size,
             color: *color,
         }
@@ -656,6 +659,7 @@ impl WwmrHeader {
             height: self.height,
             pixels: buffers.read(self.pixels)?,
             origin: self.origin,
+            per_point_origin: self.per_point_origin,
             inv_size: self.inv_size,
             color: self.color,
         })

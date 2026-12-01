@@ -32,8 +32,14 @@ mod shader_tests {
             ("wallhole.wgsl", include_str!("wallhole.wgsl")),
             ("wwmr.wgsl", include_str!("wwmr.wgsl")),
         ] {
-            naga::front::wgsl::parse_str(source)
+            let module = naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
         }
     }
 }
