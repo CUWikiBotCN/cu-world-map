@@ -117,6 +117,7 @@ pub struct Renderer {
     show_backgrounds: bool,
     show_terrain: bool,
     show_liquids: bool,
+    liquid_shading: cu_world_map_core::LiquidShading,
     category_mask: u32,
     grading_sampler: wgpu::Sampler,
     grading_view: wgpu::TextureView,
@@ -1707,6 +1708,7 @@ impl Renderer {
             show_backgrounds: true,
             show_terrain: true,
             show_liquids: true,
+            liquid_shading: cu_world_map_core::LiquidShading::Game,
             category_mask: 0b111,
             grading_sampler,
             grading_view,
@@ -1815,6 +1817,7 @@ impl Renderer {
         self.show_backgrounds = settings.background_walls;
         self.show_terrain = settings.terrain;
         self.show_liquids = settings.liquids.enabled;
+        self.liquid_shading = settings.liquids.shading;
         self.post_enabled = settings.post.enabled;
         self.post_grading = settings.post.color_grading;
         self.post_bloom = settings.post.bloom;
@@ -2630,10 +2633,12 @@ impl Renderer {
             color_attachments: &[attachment],
             ..Default::default()
         });
-        if let (Some(pipeline), Some(textures)) = (
-            &self.liquid_shader_pipeline,
-            &self.liquid_texture_bind_group,
-        ) {
+        if self.liquid_shading == cu_world_map_core::LiquidShading::Game
+            && let (Some(pipeline), Some(textures)) = (
+                &self.liquid_shader_pipeline,
+                &self.liquid_texture_bind_group,
+            )
+        {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, self.atlas_bind_group(), &[]);
             pass.set_bind_group(1, light_group, &[]);
