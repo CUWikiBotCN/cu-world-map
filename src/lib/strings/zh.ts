@@ -124,6 +124,13 @@ export const zh = {
       backgroundWalls: '背景墙',
       lights: '光源',
     },
+    source: {
+      title: '物体来源',
+      all: '全部',
+      hostSynced: '主机同步',
+      local: '本地生成',
+      overlay: '标出主机同步的物体',
+    },
     advanced: {
       title: '高级',
       ambientBoost: '暗部提亮',

@@ -25,6 +25,7 @@ pub fn object_bits(
     settings: &ViewSettings,
     objects: &[ObjectMeta],
     observer_default_hidden: bool,
+    client_export: bool,
 ) -> Vec<u32> {
     let max_id = objects.iter().map(|object| object.id).max().unwrap_or(0);
     let mut hidden = vec![false; max_id as usize + 1];
@@ -36,11 +37,12 @@ pub fn object_bits(
         ObserverMode::Auto => observer_default_hidden,
     };
     let hide_source = |object: &ObjectMeta| {
-        object.world
+        client_export
+            && object.source_relevant
             && match settings.object_source {
                 cu_world_map_core::ObjectSource::All => false,
-                cu_world_map_core::ObjectSource::HostSynced => !object.net_synced,
-                cu_world_map_core::ObjectSource::Local => object.net_synced,
+                cu_world_map_core::ObjectSource::HostSynced => !object.host_synced,
+                cu_world_map_core::ObjectSource::Local => object.host_synced,
             }
     };
 
@@ -176,12 +178,16 @@ mod tests {
                 id: 5,
                 world: true,
                 net_synced: true,
+                source_relevant: true,
+                host_synced: true,
                 ..Default::default()
             },
             ObjectMeta {
                 id: 6,
                 world: true,
                 net_synced: false,
+                source_relevant: true,
+                host_synced: false,
                 ..Default::default()
             },
             ObjectMeta {
@@ -197,7 +203,7 @@ mod tests {
     fn mod_sleep_can_hide_a_subtree() {
         let mut settings = defaults();
         settings.inactive_objects = InactiveObjects::AsExported;
-        let bits = object_bits(&settings, &objects(), false);
+        let bits = object_bits(&settings, &objects(), false, false);
         assert_eq!(bits[0] & (1 << 1), 0);
         assert_eq!(bits[0] & (1 << 2), 0);
         assert_eq!(bits[0] & (1 << 3), 1 << 3);
@@ -207,22 +213,22 @@ mod tests {
     fn other_players_hide_the_subtree() {
         let mut settings = defaults();
         settings.other_players = false;
-        let bits = object_bits(&settings, &objects(), false);
+        let bits = object_bits(&settings, &objects(), false, false);
         assert_eq!(bits[0] & (1 << 3), 0);
     }
 
     #[test]
     fn observer_modes() {
-        let bits = object_bits(&defaults(), &objects(), true);
+        let bits = object_bits(&defaults(), &objects(), true, false);
         assert_eq!(bits[0] & (1 << 4), 0);
-        let bits = object_bits(&defaults(), &objects(), false);
+        let bits = object_bits(&defaults(), &objects(), false, false);
         assert_eq!(bits[0] & (1 << 4), 1 << 4);
         let mut settings = defaults();
         settings.observer = ObserverMode::Show;
-        let bits = object_bits(&settings, &objects(), true);
+        let bits = object_bits(&settings, &objects(), true, false);
         assert_eq!(bits[0] & (1 << 4), 1 << 4);
         settings.observer = ObserverMode::Hide;
-        let bits = object_bits(&settings, &objects(), false);
+        let bits = object_bits(&settings, &objects(), false, false);
         assert_eq!(bits[0] & (1 << 4), 0);
     }
 
@@ -230,14 +236,24 @@ mod tests {
     fn object_source_filters_only_world_objects() {
         let mut settings = defaults();
         settings.object_source = cu_world_map_core::ObjectSource::HostSynced;
-        let bits = object_bits(&settings, &objects(), false);
+        let bits = object_bits(&settings, &objects(), false, true);
         assert_eq!(bits[0] & (1 << 5), 1 << 5);
         assert_eq!(bits[0] & (1 << 6), 0);
         assert_eq!(bits[0] & (1 << 7), 1 << 7);
 
         settings.object_source = cu_world_map_core::ObjectSource::Local;
-        let bits = object_bits(&settings, &objects(), false);
+        let bits = object_bits(&settings, &objects(), false, true);
         assert_eq!(bits[0] & (1 << 5), 0);
+        assert_eq!(bits[0] & (1 << 6), 1 << 6);
+        assert_eq!(bits[0] & (1 << 7), 1 << 7);
+    }
+
+    #[test]
+    fn object_source_is_ignored_outside_client_exports() {
+        let mut settings = defaults();
+        settings.object_source = cu_world_map_core::ObjectSource::HostSynced;
+        let bits = object_bits(&settings, &objects(), false, false);
+        assert_eq!(bits[0] & (1 << 5), 1 << 5);
         assert_eq!(bits[0] & (1 << 6), 1 << 6);
         assert_eq!(bits[0] & (1 << 7), 1 << 7);
     }

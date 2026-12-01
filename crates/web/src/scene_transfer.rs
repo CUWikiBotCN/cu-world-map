@@ -38,6 +38,7 @@ struct Header<'a> {
     background: [f32; 4],
     types: Cow<'a, [TypeMeta]>,
     objects: BufferId,
+    client_export: bool,
     observer_default_hidden: bool,
     pick: PickHeader<'a>,
     atlas_width: u32,
@@ -49,6 +50,7 @@ struct Header<'a> {
     backgrounds: BufferId,
     wallholes: Option<WallHolesHeader>,
     below: BufferId,
+    host_synced: BufferId,
     below_wall_splits: [u32; 2],
     above: BufferId,
     block_sort: (i64, i64),
@@ -73,6 +75,7 @@ pub(crate) fn pack(scene: &Scene, viewer: ViewerMetadata) -> Result<Array, JsVal
         background,
         types,
         objects,
+        client_export,
         observer_default_hidden,
         pick,
         atlas_width,
@@ -83,6 +86,7 @@ pub(crate) fn pack(scene: &Scene, viewer: ViewerMetadata) -> Result<Array, JsVal
         backgrounds,
         wallholes,
         below,
+        host_synced,
         below_wall_splits,
         above,
         block_sort,
@@ -105,6 +109,7 @@ pub(crate) fn pack(scene: &Scene, viewer: ViewerMetadata) -> Result<Array, JsVal
         background: *background,
         types: Cow::Borrowed(types),
         objects: buffers.write_rows(objects.iter().map(ObjectRow::from))?,
+        client_export: *client_export,
         observer_default_hidden: *observer_default_hidden,
         pick: PickHeader::pack(pick, &buffers)?,
         atlas_width: *atlas_width,
@@ -119,6 +124,7 @@ pub(crate) fn pack(scene: &Scene, viewer: ViewerMetadata) -> Result<Array, JsVal
             .as_ref()
             .map(|value| WallHolesHeader::pack(value, &buffers)),
         below: buffers.write(below),
+        host_synced: buffers.write(host_synced),
         below_wall_splits: *below_wall_splits,
         above: buffers.write(above),
         block_sort: *block_sort,
@@ -167,6 +173,7 @@ pub(crate) fn unpack(header: JsValue, buffers: Array) -> Result<(Scene, ViewerMe
             .rows::<ObjectRow>(header.objects)?
             .map(ObjectMeta::from)
             .collect(),
+        client_export: header.client_export,
         observer_default_hidden: header.observer_default_hidden,
         pick: Arc::new(header.pick.unpack(&buffers)?),
         atlas_width: header.atlas_width,
@@ -180,6 +187,7 @@ pub(crate) fn unpack(header: JsValue, buffers: Array) -> Result<(Scene, ViewerMe
             .map(|value| value.unpack(&buffers))
             .transpose()?,
         below: buffers.read(header.below)?,
+        host_synced: buffers.read(header.host_synced)?,
         below_wall_splits: header.below_wall_splits,
         above: buffers.read(header.above)?,
         block_sort: header.block_sort,
@@ -280,6 +288,9 @@ struct ObjectRow {
     has_parent: u8,
     has_player_index: u8,
     world: u8,
+    source_relevant: u8,
+    host_synced: u8,
+    _padding: [u8; 6],
 }
 
 impl From<&ObjectMeta> for ObjectRow {
@@ -294,6 +305,8 @@ impl From<&ObjectMeta> for ObjectRow {
             active_self,
             net_synced,
             world,
+            source_relevant,
+            host_synced,
             player_index,
         } = *object;
         Self {
@@ -309,6 +322,9 @@ impl From<&ObjectMeta> for ObjectRow {
             has_parent: parent.is_some().into(),
             has_player_index: player_index.is_some().into(),
             world: world.into(),
+            source_relevant: source_relevant.into(),
+            host_synced: host_synced.into(),
+            _padding: [0; 6],
         }
     }
 }
@@ -325,6 +341,8 @@ impl From<ObjectRow> for ObjectMeta {
             active_self: row.active_self != 0,
             net_synced: row.net_synced != 0,
             world: row.world != 0,
+            source_relevant: row.source_relevant != 0,
+            host_synced: row.host_synced != 0,
             player_index: (row.has_player_index != 0).then_some(row.player_index),
         }
     }

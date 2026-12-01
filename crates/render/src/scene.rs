@@ -106,6 +106,7 @@ pub struct Scene {
     pub background: [f32; 4],
     pub types: Vec<TypeMeta>,
     pub objects: Vec<ObjectMeta>,
+    pub client_export: bool,
     pub observer_default_hidden: bool,
     pub pick: Arc<PickIndex>,
     pub atlas_width: u32,
@@ -116,6 +117,8 @@ pub struct Scene {
     pub backgrounds: Vec<Instance>,
     pub wallholes: Option<WallHoles>,
     pub below: Vec<Instance>,
+    /// One sprite instance per host-synced `world` object, used for the client-only outline overlay.
+    pub host_synced: Vec<Instance>,
     /// Ends of the sorted `below` ranges drawn before chunk backgrounds and before wallholes.
     pub below_wall_splits: [u32; 2],
     pub above: Vec<Instance>,
@@ -223,6 +226,10 @@ pub struct ObjectMeta {
     pub active_self: bool,
     pub net_synced: bool,
     pub world: bool,
+    /// True for a world object or any visual descendant of one.
+    pub source_relevant: bool,
+    /// True for a host-synced root or any visual descendant of one.
+    pub host_synced: bool,
     pub player_index: Option<i64>,
 }
 
@@ -346,9 +353,32 @@ fn build_scene_inner(
         .map(|(index, object)| (object.id, (index + 1) as u32))
         .collect();
     let active_objects = build_active_map(objects);
+    let client_export = world
+        .multiplayer
+        .as_ref()
+        .is_some_and(|multiplayer| multiplayer.role.as_deref() == Some("client"));
+    let world_objects = object_descendants(
+        objects,
+        objects
+            .iter()
+            .filter(|object| object.category == "world")
+            .map(|object| object.id),
+    );
+    let host_synced_objects = if client_export {
+        object_descendants(
+            objects,
+            objects
+                .iter()
+                .filter(|object| object.category == "world" && object.net_synced)
+                .map(|object| object.id),
+        )
+    } else {
+        HashSet::new()
+    };
     let (group_counts, type_counts) = collect_group_stats(objects, groups, &active_objects);
     let (types, object_types) = build_type_table(objects, groups, &object_index);
-    let object_meta = build_object_meta(objects, &object_index);
+    let object_meta =
+        build_object_meta(objects, &object_index, &world_objects, &host_synced_objects);
     let observer_default_hidden = !immortal_snail(&world.run);
     timer.mark("object_tables");
 
@@ -681,6 +711,7 @@ fn build_scene_inner(
     let mut wallhole_ground: Option<String> = None;
     let mut below: Vec<SortedInstance> = Vec::new();
     let mut above: Vec<SortedInstance> = Vec::new();
+    let mut host_bounds: BTreeMap<u32, HostBounds> = BTreeMap::new();
     let mut tie = 0u64;
     let mut background_instances = 0u64;
     let mut object_instances = 0u64;
@@ -873,6 +904,9 @@ fn build_scene_inner(
             if !is_background {
                 instance.flags |= FLAG_OBJECT | category_flag(&object.category);
             }
+            if host_synced_objects.contains(&object.id) {
+                include_host_bounds(&mut host_bounds, instance);
+            }
             let key = sort_key(sorting.as_ref(), &layer_values, (0, 0));
             if material
                 .and_then(|material| material.get("shader"))
@@ -1059,6 +1093,9 @@ fn build_scene_inner(
                         .unwrap_or(0),
                     object_id: object_index.get(&object.id).copied().unwrap_or(0),
                 };
+                if host_synced_objects.contains(&object.id) {
+                    include_host_bounds(&mut host_bounds, instance);
+                }
                 target.push(SortedInstance { key, tie, instance });
                 tie += 1;
                 line_instances += 1;
@@ -1294,6 +1331,28 @@ fn build_scene_inner(
         type_counts,
     };
 
+    let host_synced = host_bounds
+        .into_iter()
+        .map(|(object_id, bounds)| {
+            let half = [
+                (bounds.max[0] - bounds.min[0]) * 0.5,
+                (bounds.max[1] - bounds.min[1]) * 0.5,
+            ];
+            Instance {
+                center: [
+                    (bounds.min[0] + bounds.max[0]) * 0.5,
+                    (bounds.min[1] + bounds.max[1]) * 0.5,
+                ],
+                axis_x: [half[0], 0.0],
+                axis_y: [0.0, half[1]],
+                type_id: bounds.type_id,
+                flags: bounds.flags,
+                object_id,
+                ..Default::default()
+            }
+        })
+        .collect::<Vec<_>>();
+
     Ok(Scene {
         width,
         height,
@@ -1302,6 +1361,7 @@ fn build_scene_inner(
         background,
         types,
         objects: object_meta,
+        client_export,
         observer_default_hidden,
         pick,
         atlas_width: atlas.width,
@@ -1312,6 +1372,7 @@ fn build_scene_inner(
         backgrounds,
         wallholes,
         below,
+        host_synced,
         below_wall_splits,
         above,
         block_sort,
@@ -1335,6 +1396,40 @@ struct ChunkBuilder {
     liquid_below: Vec<Instance>,
     liquid_above: Vec<Instance>,
     block_count: u32,
+}
+
+struct HostBounds {
+    min: [f32; 2],
+    max: [f32; 2],
+    type_id: u32,
+    flags: u32,
+}
+
+fn include_host_bounds(bounds: &mut BTreeMap<u32, HostBounds>, instance: Instance) {
+    if instance.object_id == 0 {
+        return;
+    }
+    let x = instance.axis_x;
+    let y = instance.axis_y;
+    let center = instance.center;
+    let corners = [
+        [center[0] - x[0] - y[0], center[1] - x[1] - y[1]],
+        [center[0] + x[0] - y[0], center[1] + x[1] - y[1]],
+        [center[0] + x[0] + y[0], center[1] + x[1] + y[1]],
+        [center[0] - x[0] + y[0], center[1] - x[1] + y[1]],
+    ];
+    let entry = bounds.entry(instance.object_id).or_insert(HostBounds {
+        min: corners[0],
+        max: corners[0],
+        type_id: instance.type_id,
+        flags: instance.flags,
+    });
+    for point in corners {
+        entry.min = [entry.min[0].min(point[0]), entry.min[1].min(point[1])];
+        entry.max = [entry.max[0].max(point[0]), entry.max[1].max(point[1])];
+    }
+    entry.type_id = instance.type_id;
+    entry.flags = instance.flags;
 }
 
 struct SortedInstance {
@@ -1968,9 +2063,38 @@ fn immortal_snail(run: &Value) -> bool {
     }
 }
 
+fn object_descendants(
+    objects: &[ObjectRecord],
+    roots: impl IntoIterator<Item = i64>,
+) -> HashSet<i64> {
+    let parents: HashMap<i64, Option<i64>> = objects
+        .iter()
+        .map(|object| (object.id, object.parent))
+        .collect();
+    let roots: HashSet<i64> = roots.into_iter().collect();
+    let mut members = HashSet::new();
+    for object in objects {
+        let mut cursor = Some(object.id);
+        let mut seen = HashSet::new();
+        while let Some(id) = cursor {
+            if !seen.insert(id) {
+                break;
+            }
+            if roots.contains(&id) {
+                members.insert(object.id);
+                break;
+            }
+            cursor = parents.get(&id).copied().flatten();
+        }
+    }
+    members
+}
+
 fn build_object_meta(
     objects: &[ObjectRecord],
     object_index: &HashMap<i64, u32>,
+    world_objects: &HashSet<i64>,
+    host_synced_objects: &HashSet<i64>,
 ) -> Vec<ObjectMeta> {
     objects
         .iter()
@@ -1994,6 +2118,8 @@ fn build_object_meta(
                 active_self: object.active_self.unwrap_or(object.active_in_hierarchy),
                 net_synced: object.net_synced,
                 world: object.category == "world",
+                source_relevant: world_objects.contains(&object.id),
+                host_synced: host_synced_objects.contains(&object.id),
                 player_index: object.player.map(|player| player.index),
             })
         })
@@ -2892,6 +3018,35 @@ mod tests {
     const SYNTHETIC: &[u8] = include_bytes!("../../../fixtures/synthetic.cuwe.zip");
 
     #[test]
+    fn descendant_collection_includes_visual_children_and_stops_on_cycles() {
+        let object = |id, parent, category: &str, net_synced| ObjectRecord {
+            id,
+            name: String::new(),
+            parent,
+            base_name: String::new(),
+            category: category.to_owned(),
+            active_self: None,
+            active_in_hierarchy: true,
+            player: None,
+            inactive_by: None,
+            net_synced,
+            position: [0.0; 3],
+            euler_z: 0.0,
+            lossy_scale: [1.0; 3],
+            components: Vec::new(),
+        };
+        let objects = [
+            object(1, None, "world", true),
+            object(2, Some(1), "scene", false),
+            object(3, None, "world", false),
+            object(4, Some(3), "scene", false),
+            object(5, Some(6), "scene", false),
+            object(6, Some(5), "scene", false),
+        ];
+        assert_eq!(object_descendants(&objects, [1]), HashSet::from([1, 2]));
+    }
+
+    #[test]
     fn wall_layers_draw_behind_later_objects_but_in_front_of_the_backdrop() {
         let sprite = |key, tie| SortedInstance {
             key,
@@ -2981,7 +3136,12 @@ mod tests {
             player[0],
             player[1],
             &type_bits(&settings, &scene.types),
-            &object_bits(&settings, &scene.objects, scene.observer_default_hidden),
+            &object_bits(
+                &settings,
+                &scene.objects,
+                scene.observer_default_hidden,
+                scene.client_export,
+            ),
         );
         assert!(picked.block.is_some());
         assert!(

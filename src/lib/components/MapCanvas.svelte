@@ -421,7 +421,11 @@ function layerKind(s: ExportSummary): string {
       <div class="map-overlay error">{displayError}</div>
     {/if}
     {#if panel === 'display' && stats}
-      <DisplayPanel {stats} onClose={() => (panel = null)} />
+      <DisplayPanel
+        {stats}
+        client={summary.multiplayer?.role === 'client'}
+        onClose={() => (panel = null)}
+      />
     {:else if panel === 'inspector'}
       <Inspector {summary} {stats} {selection} onClose={() => (panel = null)} />
     {/if}

@@ -30,6 +30,29 @@ pub enum MapLayer {
     LiquidAbove,
     AboveObjects,
     VolumeLights,
+    HostSyncedOverlay,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OutlineVertex {
+    position: [f32; 2],
+    object_id: u32,
+    type_id: u32,
+    flags: u32,
+}
+
+impl OutlineVertex {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Uint32,
+            2 => Uint32,
+            3 => Uint32
+        ],
+    };
 }
 
 const DEFAULT_LAYERS: &[MapLayer] = &[
@@ -42,6 +65,7 @@ const DEFAULT_LAYERS: &[MapLayer] = &[
     MapLayer::LiquidAbove,
     MapLayer::AboveObjects,
     MapLayer::VolumeLights,
+    MapLayer::HostSyncedOverlay,
 ];
 
 fn srgb_to_linear(value: f32) -> f64 {
@@ -142,6 +166,7 @@ pub struct Renderer {
     object_visibility_buffer: wgpu::Buffer,
     object_visibility_bind_group: wgpu::BindGroup,
     object_meta: Vec<crate::scene::ObjectMeta>,
+    client_export: bool,
     observer_default_hidden: bool,
     pick_index: std::sync::Arc<crate::pick::PickIndex>,
     layers: Vec<MapLayer>,
@@ -156,6 +181,11 @@ pub struct Renderer {
     below_wall_splits: [u32; 2],
     above: Option<wgpu::Buffer>,
     above_count: u32,
+    host_synced: Option<wgpu::Buffer>,
+    host_synced_count: u32,
+    host_synced_pipeline: wgpu::RenderPipeline,
+    host_synced_bind_group: wgpu::BindGroup,
+    show_host_synced_overlay: bool,
     background: wgpu::Color,
     has_liquids: bool,
     liquid_layers: [Option<LiquidLayer>; 2],
@@ -631,6 +661,107 @@ impl Renderer {
                 binding: 0,
                 resource: object_visibility_buffer.as_entire_binding(),
             }],
+        });
+
+        let host_synced_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("host synced overlay layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let host_synced_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("host synced overlay shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("host_synced.wgsl").into()),
+        });
+        let host_synced_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("host synced overlay pipeline layout"),
+                bind_group_layouts: &[Some(&host_synced_layout)],
+                immediate_size: 0,
+            });
+        let host_synced_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("host synced overlay pipeline"),
+            layout: Some(&host_synced_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &host_synced_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(OutlineVertex::LAYOUT)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &host_synced_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let host_synced_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("host synced overlay bind group"),
+            layout: &host_synced_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: object_visibility_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: visibility_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let host_synced_vertices = host_synced_vertices(&scene.host_synced);
+        let host_synced = (!host_synced_vertices.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("host synced overlay vertices"),
+                contents: bytemuck::cast_slice(&host_synced_vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
         });
 
         let light_map_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1778,6 +1909,7 @@ impl Renderer {
             object_visibility_buffer,
             object_visibility_bind_group,
             object_meta: scene.objects.clone(),
+            client_export: scene.client_export,
             observer_default_hidden: scene.observer_default_hidden,
             pick_index: scene.pick.clone(),
             layers: DEFAULT_LAYERS.to_vec(),
@@ -1792,6 +1924,11 @@ impl Renderer {
             below_wall_splits: scene.below_wall_splits,
             above,
             above_count: scene.above.len() as u32,
+            host_synced,
+            host_synced_count: scene.host_synced.len() as u32 * 8,
+            host_synced_pipeline,
+            host_synced_bind_group,
+            show_host_synced_overlay: false,
             background: export_background,
             has_liquids,
             liquid_layers: [None, None],
@@ -1864,6 +2001,7 @@ impl Renderer {
         self.liquid_shading = settings.liquids.shading;
         self.wallhole_mode = settings.wallhole;
         self.wwmr_mode = settings.wwmr;
+        self.show_host_synced_overlay = settings.host_synced_overlay;
         self.post_enabled = settings.post.enabled;
         self.post_grading = settings.post.color_grading;
         self.post_bloom = settings.post.bloom;
@@ -1888,6 +2026,7 @@ impl Renderer {
             settings,
             &self.object_meta,
             self.observer_default_hidden,
+            self.client_export,
         );
         self.queue.write_buffer(
             &self.object_visibility_buffer,
@@ -1951,6 +2090,7 @@ impl Renderer {
             settings,
             &self.object_meta,
             self.observer_default_hidden,
+            self.client_export,
         );
         self.pick_index
             .pick(world_x, world_y, &visible_types, &visible_objects)
@@ -2048,6 +2188,17 @@ impl Renderer {
             MapLayer::VolumeLights => {
                 if lighting && self.volume_count > 0 {
                     self.draw_volume_lights(pass);
+                }
+            }
+            MapLayer::HostSyncedOverlay => {
+                if self.show_host_synced_overlay
+                    && self.host_synced_count > 0
+                    && let Some(buffer) = &self.host_synced
+                {
+                    pass.set_pipeline(&self.host_synced_pipeline);
+                    pass.set_bind_group(0, &self.host_synced_bind_group, &[]);
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..self.host_synced_count, 0..1);
                 }
             }
         }
@@ -3115,6 +3266,32 @@ fn upload_light_instances(
     )
 }
 
+fn host_synced_vertices(instances: &[Instance]) -> Vec<OutlineVertex> {
+    let mut vertices = Vec::with_capacity(instances.len() * 8);
+    for instance in instances {
+        let center = instance.center;
+        let x = instance.axis_x;
+        let y = instance.axis_y;
+        let corners = [
+            [center[0] - x[0] - y[0], center[1] - x[1] - y[1]],
+            [center[0] + x[0] - y[0], center[1] + x[1] - y[1]],
+            [center[0] + x[0] + y[0], center[1] + x[1] + y[1]],
+            [center[0] - x[0] + y[0], center[1] - x[1] + y[1]],
+        ];
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+            for point in [corners[a], corners[b]] {
+                vertices.push(OutlineVertex {
+                    position: point,
+                    object_id: instance.object_id,
+                    type_id: instance.type_id,
+                    flags: instance.flags,
+                });
+            }
+        }
+    }
+    vertices
+}
+
 fn draw_buffer(
     pass: &mut wgpu::RenderPass<'_>,
     buffer: Option<&wgpu::Buffer>,
@@ -3177,8 +3354,29 @@ fn view_matrix(camera: &ViewCamera) -> [[f32; 4]; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{WwmrOrigins, downsample_rgba, resolve_background, wallhole_layer_uv_scale};
+    use super::{
+        WwmrOrigins, downsample_rgba, host_synced_vertices, resolve_background,
+        wallhole_layer_uv_scale,
+    };
+    use crate::scene::Instance;
     use cu_world_map_core::WwmrMode;
+
+    #[test]
+    fn host_synced_outline_uses_eight_vertices_and_keeps_object_id() {
+        let instance = Instance {
+            center: [2.0, 3.0],
+            axis_x: [1.0, 0.0],
+            axis_y: [0.0, 2.0],
+            object_id: 7,
+            ..Default::default()
+        };
+        let vertices = host_synced_vertices(&[instance]);
+        assert_eq!(vertices.len(), 8);
+        assert!(vertices.iter().all(|vertex| vertex.object_id == 7));
+        assert_eq!(vertices[0].position, [1.0, 1.0]);
+        assert_eq!(vertices[1].position, [3.0, 1.0]);
+        assert_eq!(vertices[6].position, [1.0, 5.0]);
+    }
 
     #[test]
     fn wallhole_layer_uv_scale_uses_both_half_sizes_and_flips_y() {

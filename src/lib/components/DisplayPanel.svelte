@@ -1,5 +1,6 @@
 <script lang="ts">
 import type { ViewerStats } from '../../types'
+import type { ViewSettings } from '../generated/ViewSettings'
 import type { WallholeMode } from '../generated/WallholeMode'
 import type { WwmrMode } from '../generated/WwmrMode'
 import {
@@ -13,7 +14,8 @@ import {
 } from '../stores/view-settings.svelte'
 import { zh } from '../strings/zh'
 
-let { stats, onClose }: { stats: ViewerStats; onClose: () => void } = $props()
+let { stats, onClose, client }: { stats: ViewerStats; onClose: () => void; client: boolean } =
+  $props()
 
 const presetOptions = Object.entries(PRESET_LABELS)
 
@@ -189,6 +191,37 @@ function parseColor(value: string): [number, number, number] {
       </label>
     {/each}
   </div>
+
+  {#if client}
+    <div class="source">
+      <div class="group-title">{zh.display.source.title}</div>
+      <label class="field">
+        <select
+          aria-label={zh.display.source.title}
+          value={viewSettings.objectSource}
+          onchange={(event) =>
+            updateViewSettings((settings) => {
+              settings.objectSource = event.currentTarget.value as ViewSettings['objectSource']
+            })}
+        >
+          <option value="all">{zh.display.source.all}</option>
+          <option value="local">{zh.display.source.local}</option>
+          <option value="hostSynced">{zh.display.source.hostSynced}</option>
+        </select>
+      </label>
+      <label class="check">
+        <input
+          type="checkbox"
+          checked={viewSettings.hostSyncedOverlay}
+          onchange={(event) =>
+            updateViewSettings((settings) => {
+              settings.hostSyncedOverlay = event.currentTarget.checked
+            })}
+        />
+        {zh.display.source.overlay}
+      </label>
+    </div>
+  {/if}
 
   <input
     class="search"
@@ -519,6 +552,17 @@ function parseColor(value: string): [number, number, number] {
   .special {
     padding: 0.35rem 0.45rem;
     border-bottom: 1px solid var(--border);
+  }
+
+  .source {
+    display: grid;
+    gap: 0.35rem;
+    padding: 0.35rem 0.6rem;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .source .field {
+    grid-template-columns: 1fr;
   }
 
   .search {
