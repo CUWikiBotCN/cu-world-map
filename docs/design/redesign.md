@@ -157,6 +157,8 @@
 | `第 9 层跟随光` | 下拉：`导出相机位置` / `逐点` / `关闭` | `wwmr` | 默认导出相机位置 |
 | `被 mod 关掉的对象` | 下拉：`按游戏状态` / `按导出原样` | `inactive_objects` | 默认按游戏状态，即把 `inactive_by` 对象视为活动 |
 | `其他玩家` | 勾选框 | `other_players` | 只在联机导出显示；默认显示 |
+| `物体来源` | 分段：`全部` / `本地生成` / `主机同步` | `object_source` | 只在 `multiplayer.role` 为 `client` 时显示；默认“全部”，按客户端看到的样子显示 |
+| `标出主机同步的物体` | 勾选框 | `host_synced_overlay` | 只在客户端导出显示；用叠加层标出 `net_synced` 物体 |
 | `观察者` | 下拉：`自动` / `显示` / `隐藏` | `observer` | 自动 = 只有 `immortalsnail` 跑局显示 |
 | `背景色` | 勾选框 `跟随导出` + 颜色选择 | `background` | 关闭跟随后使用自定义颜色 |
 | `缩小时` | 分段：`平滑` / `像素` | `minification` | 平滑使用 mipmap + 线性缩小；像素保留硬边 |
@@ -436,6 +438,8 @@ Rust 定义（serde），TS 类型由它生成。字段名用 camelCase；所有
 | `wwmr` | `"native" \| "perPoint" \| "off"` | `native` | 高级下拉 | 第 9 层跟随光画法 |
 | `inactiveObjects` | `"asGame" \| "asExported"` | `asGame` | 高级下拉 | `inactive_by` 对象按游戏状态/导出原样 |
 | `otherPlayers` | `bool` | `true` | 高级（联机） | 显示其他玩家 |
+| `objectSource` | `"all" \| "hostSynced" \| "local"` | `all` | 高级（仅客户端导出） | 按来源过滤 `world` 分类物体；见 7.6。主机/单人导出忽略此字段 |
+| `hostSyncedOverlay` | `bool` | `false` | 高级（仅客户端导出） | 用叠加层标出主机同步的物体；见 7.6 |
 | `observer` | `"auto" \| "show" \| "hide"` | `auto` | 高级下拉 | 观察者 |
 | `terrain` | `bool` | `true` | 分组“地形” | 物块 |
 | `backgroundWalls` | `bool` | `true` | 分组“背景墙” | ChunkBack / chunks.json 背景 |
@@ -464,7 +468,7 @@ Rust 定义（serde），TS 类型由它生成。字段名用 camelCase；所有
 每个字段至少有一个控件；阶段 2 的验收会逐项走查：
 
 - 显示面板主区：`lighting`、`ambientBoost`、`post.enabled`、`terrain`、`backgroundWalls`、`liquids.enabled`、`lights`、`groups`、`types`。
-- 高级：`lightIntensity`、`post.*`、`liquids.settle`、`liquids.shading`、`wallhole`、`wwmr`、`inactiveObjects`、`otherPlayers`、`observer`、`background`、`minification`。
+- 高级：`lightIntensity`、`post.*`、`liquids.settle`、`liquids.shading`、`wallhole`、`wwmr`、`inactiveObjects`、`otherPlayers`、`observer`、`background`、`minification`；`objectSource`、`hostSyncedOverlay` 只在客户端导出出现。
 - 检查器“联机与模组”：`syncOverlay`、`showPlayerNames`。
 - 预设和恢复默认只改 `ViewSettings`，不改文件或视图相机。
 
@@ -555,9 +559,10 @@ Rust 定义（serde），TS 类型由它生成。字段名用 camelCase；所有
 联机：
 
 - 身份：`主机` / `客户端` / `专用服务器` / `离线（Together 已启用）`；Together 版本；是否匿名。
-- 玩家表：编号、名称（默认显示真名；设置能持久化时保持这个默认；可切换 `Player N`）、本地/主机徽标、角色类型、坐标、存活；点一行在地图上定位。切换到匿名时提示“导出可能含他人名字，分享截图前请确认”。
-- 计数：玩家数、`chunk_sleep_objects`、`net_synced_objects`、`lookups_missing`。
-- 说明：`Together 为性能关掉了 N 个远处对象；查看器默认按游戏状态显示。`
+- 玩家表：编号、名称（默认显示真名；设置能持久化时保持这个默认；可切换 `Player N`）、本地/主机徽标、角色类型、坐标、存活；`body_frozen` 为 true 时加徽标 `远处，已冻结`，悬停说明 `姿势和灯是离开视野时的状态，位置仍在更新`，为 false 或 null 时不显示；点一行在地图上定位。切换到匿名时提示“导出可能含他人名字，分享截图前请确认”。
+- 计数：玩家数、`net_synced_objects`、`lookups_missing`，以及 `inactive_by_counts` 逐项：`chunk_sleep` 远处休眠、`cull_world` 视野剔除、`wallhole_zones` 墙洞；未知取值显示原文。旧的 `chunk_sleep_objects` 不再单独显示；`chunk_sleep` 的计数取 `inactive_by_counts.chunk_sleep`。
+- 物体来源（仅客户端导出）：分别显示主机同步和本地生成的对象数；见 7.6。
+- 说明：`Together 为性能关掉了 N 个对象；查看器默认按游戏状态显示。` `N` 为 `inactive_by_counts` 各项之和；不写“远处”，因为视野剔除和墙洞不全在远处。
 
 模组：
 
@@ -568,6 +573,8 @@ Rust 定义（serde），TS 类型由它生成。字段名用 camelCase；所有
 同步可信度（仅客户端导出）：
 
 - 角色、`sync_chunk_tiles`、网格大小、`log` 状态（`installed` / `missing` / `failed` / 无）、`region_now`。
+- 客户端同步助手：`tiles.map_sync` 为 null 时不显示这一行；否则显示版本、状态（中文）、请求区域数、收到的块数、确认块数（`confirmed_seconds_ago` 中非 null 的格子数）。状态映射：`off` 关闭、`waiting` 等待、`running` 运行中、`idle` 空闲，`stopped: …` 显示 `已停止：…`，`failed: …` 显示 `失败：…`。
+- `checked_seconds_ago` 已合并 Together 自己的核对和助手的确认，每块取较新的一次。
 - 勾选框 `显示同步可信区域`，对应 `ViewSettings.syncOverlay`。
 - 主机导出没有 `sync.json`，显示说明：`主机导出没有同步可信度数据；客户端导出的数据只描述导出时点。`
 
@@ -581,13 +588,25 @@ Rust 定义（serde），TS 类型由它生成。字段名用 camelCase；所有
 |---|---|---|
 | 0–10 秒内检查过 | 绿色，填充 0.22 / 边框 0.7 | `10 秒内` |
 | 10–60 秒 | 黄色，填充 0.22 / 边框 0.7 | `1 分钟内` |
-| 超过 60 秒 | 橙色，填充 0.22 / 边框 0.7 | `较旧` |
+| 超过 60 秒 | 蓝灰色（非警示），填充 0.18 / 边框 0.5 | `更早核对` |
 | `null`（本层未检查） | 灰色，填充 0.08 / 边框 0.3 | `未检查` |
 | `region_now` 当前检查区域 | 强调色虚线边框，2 px | `当前检查范围` |
 
-本机 round14 客户端第 0 层样本：1024 个同步格，220 个有检查时间；其中 64 个 ≤10 秒、16 个 10–60 秒、140 个 >60 秒，804 个 `null`；`region_now` 是 8×8 格。阈值 10 秒/60 秒能把“刚同步”“一分钟内”“很旧”分开，适合图例。
+本机 round14 客户端第 0 层样本：1024 个同步格，220 个有检查时间；其中 64 个 ≤10 秒、16 个 10–60 秒、140 个 >60 秒，804 个 `null`；`region_now` 是 8×8 格。阈值 10 秒/60 秒是按 Together 每秒核对设计的；助手大约每 5 分钟复查一次，开着助手时大部分格子会落进“更早核对”。“更早核对”不是警示色：间隔长只表示距上次确认更久，不代表数据不可信。悬停显示具体秒数和来源：`map_sync.confirmed_seconds_ago` 有值即为助手确认，否则按 Together 自己的核对时间；`checked_seconds_ago` 每格取两者中较新的一次。
 
 叠加层在所有对象和体积光之后、后处理之前绘制，使用世界坐标，不随缩放改变粗细（边框按屏幕像素计算）。`log` 不是 `installed` 时只画 `region_now` 虚线，图例显示 `无法判断检查时间`。透明度可在设置里调吗？本次固定；如果用户需要，以后加 `syncOverlayOpacity`。
+
+### 7.6 客户端导出的物体来源
+
+只在 `multiplayer.role` 为 `client` 的导出里区分物体来源。主机导出和单人导出不显示这两个控件，也绝不能用 `net_synced` 过滤：主机导出约 7000 个物体里只有 35–52 个带 `net_synced`，按它过滤会几乎清空画面。
+
+- 两种来源：主机同步（`world` 分类里 `net_synced: true` 的物体）；本地生成（`world` 分类里不带 `net_synced` 的物体）。其他分类不参与这个过滤。
+- 默认 `objectSource = all`，按客户端看到的样子显示，不区分来源。
+- `objectSource` 只看一种来源；`hostSyncedOverlay` 在主机同步物体上画 1 px 强调色描边（按屏幕像素），不改变对象颜色。
+- 控件文字用 `全部` / `本地生成` / `主机同步`，不用“未核对”“不可信”；主机同步是正常状态，不是警告。
+- 过滤只影响对象实例；地形、液体、背景墙不受影响。灯跟随所属对象，对象被过滤时灯一起消失。
+- 检查器“联机与模组”显示两种来源的对象数；叠加层打开时图例说明描边表示“主机同步”。
+- 两个字段走 `ViewSettings`，和其他设置一样保存到 `localStorage`；切换来源只更新对象可见位集，不重建场景。
 
 ## 8. 参考
 
@@ -680,7 +699,7 @@ Rust 定义（serde），TS 类型由它生成。字段名用 camelCase；所有
 8. 液体沉降的额外规则（y ≤ 2 删除、1 号和 2 号上下相邻合并）目前只出现在私有渲染器的 `liquids.py`，README 说它是 `FluidManager.SimulationStep` 的移植。阶段 1 没有拿到独立的游戏源码证据，因此**删除了这两条额外规则**，只保留下落和左右扩散；如果以后拿到反汇编/源码证据再加回。
 9. 所有静默回退计入警告：调色板缺贴图、对象缺贴图、线缺贴图、未知液体着色器、未知 `texture_mode`、图集满、缺失文件。
 10. 缩小时加 mipmap；`minification=smooth` 用线性 mipmap，`pixel` 用最近点；放大始终最近点，保持像素画。
-11. 0.3.0 的 `mods.json`、`sync.json`、`multiplayer`、`player`、`inactive_by`、`net_synced`、`texture_runtime` 都读入检查器；`sync.json` 另有叠加层。
+11. 0.3.0 的 `mods.json`、`sync.json`、`multiplayer`、`player`、`inactive_by`、`net_synced`、`texture_runtime` 都读入检查器；0.3.1/0.3.2 新增的 `inactive_by_counts`、`players[].body_frozen`、`tiles.map_sync` 同样读入。`sync.json` 另有叠加层。
 
 ### 9.8 前端拆分
 
