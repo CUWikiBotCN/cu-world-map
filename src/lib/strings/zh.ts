@@ -377,7 +377,7 @@ export const zh = {
     export: '导出',
     cancel: '取消',
     fullScale: '整层按每格 8 像素导出。',
-    bloom: '整层导出不包含泛光；泛光是屏幕效果，分块会在接缝处断裂。',
+    bloom: '图片将保留当前的泛光效果。',
     progress: '分块导出进度',
     tileProgress: (done: number, total: number) => `已渲染 ${done} / ${total} 块`,
     encoding: '正在编码 PNG…',

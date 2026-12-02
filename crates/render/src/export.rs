@@ -2,6 +2,10 @@
 use crate::ViewCamera;
 use serde::Serialize;
 
+pub(crate) const BLOOM_LEVELS: u32 = 4;
+const BLOOM_GRID: u32 = 1 << BLOOM_LEVELS;
+// Four texels per blur direction at each scale, plus down/up sampling footprints.
+const BLOOM_HALO: u32 = 8 * BLOOM_GRID;
 const FULL_TILE_SIDE: u32 = 1024;
 const MAX_RGBA: u64 = 512 * 1024 * 1024;
 
@@ -16,6 +20,8 @@ pub struct ExportPlan {
     pub reason: Option<&'static str>,
     #[serde(skip)]
     tile_side: u32,
+    #[serde(skip)]
+    bloom: bool,
     #[serde(skip)]
     pub camera: ViewCamera,
     #[serde(skip)]
@@ -76,6 +82,7 @@ impl ExportPlan {
             rgba_bytes: bytes as f64,
             reason,
             tile_side,
+            bloom: true,
             full,
             tiles: if reason.is_some() {
                 0
@@ -94,6 +101,11 @@ impl ExportPlan {
         }
     }
 
+    pub fn with_bloom(mut self, enabled: bool) -> Self {
+        self.bloom = enabled;
+        self
+    }
+
     pub fn tile(&self, index: u32) -> Option<ExportTile> {
         if index >= self.tiles {
             return None;
@@ -103,16 +115,39 @@ impl ExportPlan {
         let y = (index / cols) * self.tile_side;
         let width = self.tile_side.min(self.width - x);
         let height = self.tile_side.min(self.height - y);
-        Some(ExportTile::new(&self.camera, x, y, width, height))
+        Some(ExportTile::new(
+            &self.camera,
+            x,
+            y,
+            width,
+            height,
+            self.full && self.bloom,
+        ))
     }
 }
 
 impl ExportTile {
-    pub(crate) fn new(camera: &ViewCamera, x: u32, y: u32, width: u32, height: u32) -> Self {
-        let left = x.saturating_sub(1);
-        let top = y.saturating_sub(1);
-        let right = (x + width + 1).min(camera.viewport[0] as u32);
-        let bottom = (y + height + 1).min(camera.viewport[1] as u32);
+    pub(crate) fn new(
+        camera: &ViewCamera,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        bloom: bool,
+    ) -> Self {
+        let (halo, grid) = if bloom {
+            (BLOOM_HALO, BLOOM_GRID)
+        } else {
+            (1, 1)
+        };
+        let left = x.saturating_sub(halo) / grid * grid;
+        let top = y.saturating_sub(halo) / grid * grid;
+        let right = (x + width + halo)
+            .next_multiple_of(grid)
+            .min(camera.viewport[0] as u32);
+        let bottom = (y + height + halo)
+            .next_multiple_of(grid)
+            .min(camera.viewport[1] as u32);
         let center =
             camera.screen_to_world([(left + right) as f32 * 0.5, (top + bottom) as f32 * 0.5]);
         Self {
@@ -169,7 +204,7 @@ mod tests {
             }
         }
         assert_eq!(area, plan.width * plan.height);
-        assert_eq!(plan.tile(1).unwrap().camera.viewport[0], 1026.);
+        assert_eq!(plan.tile(1).unwrap().camera.viewport[0], 1184.);
         assert!(plan.tile(plan.tiles).is_none());
     }
     #[test]

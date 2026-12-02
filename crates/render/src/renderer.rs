@@ -30,7 +30,6 @@ pub enum MapLayer {
     Terrain,
     LiquidAbove,
     AboveObjects,
-    VolumeLights,
     SyncTrust,
     HostSyncedOverlay,
 }
@@ -66,7 +65,6 @@ const DEFAULT_LAYERS: &[MapLayer] = &[
     MapLayer::Terrain,
     MapLayer::LiquidAbove,
     MapLayer::AboveObjects,
-    MapLayer::VolumeLights,
     MapLayer::SyncTrust,
     MapLayer::HostSyncedOverlay,
 ];
@@ -123,6 +121,7 @@ pub struct Renderer {
     bloom_settings: Option<crate::bloom::BloomSettings>,
     bloom_prefilter_pipeline: wgpu::RenderPipeline,
     bloom_blur_pipeline: wgpu::RenderPipeline,
+    bloom_up_pipeline: wgpu::RenderPipeline,
     bloom_layout: wgpu::BindGroupLayout,
     bloom_sampler: wgpu::Sampler,
     bloom: Option<BloomGpu>,
@@ -207,6 +206,8 @@ pub struct Renderer {
     volume_count: u32,
     point_lights: Vec<crate::scene::PointLight>,
     volume_lights: Vec<crate::scene::PointLight>,
+    volume_groups: Vec<crate::scene::VolumeGroup>,
+    visible_volume_offsets: Vec<u32>,
     light_sampler: wgpu::Sampler,
     white_light_bind_group: wgpu::BindGroup,
     light_map: Option<LightMapGpu>,
@@ -250,13 +251,18 @@ struct SceneTarget {
 struct BloomGpu {
     width: u32,
     height: u32,
-    _texture_a: wgpu::Texture,
-    view_a: wgpu::TextureView,
-    _texture_b: wgpu::Texture,
-    view_b: wgpu::TextureView,
+    levels: Vec<BloomLevel>,
     prefilter_uniform: wgpu::Buffer,
-    blur_h_uniform: wgpu::Buffer,
-    blur_v_uniform: wgpu::Buffer,
+}
+struct BloomLevel {
+    view: wgpu::TextureView,
+    blur: Option<BloomBlur>,
+}
+struct BloomBlur {
+    scratch: wgpu::TextureView,
+    horizontal: wgpu::BindGroup,
+    vertical: wgpu::BindGroup,
+    upsample: wgpu::BindGroup,
 }
 
 struct LightMapGpu {
@@ -1461,12 +1467,32 @@ impl Renderer {
             &bloom_pipeline_layout,
             &bloom_prefilter_shader,
             SCENE_FORMAT,
+            "fs_main",
+            wgpu::BlendState::REPLACE,
         );
         let bloom_blur_pipeline = create_fullscreen_pipeline(
             device,
             &bloom_pipeline_layout,
             &bloom_blur_shader,
             SCENE_FORMAT,
+            "fs_main",
+            wgpu::BlendState::REPLACE,
+        );
+        let mix = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Constant,
+            dst_factor: wgpu::BlendFactor::OneMinusConstant,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let bloom_up_pipeline = create_fullscreen_pipeline(
+            device,
+            &bloom_pipeline_layout,
+            &bloom_blur_shader,
+            SCENE_FORMAT,
+            "fs_upsample",
+            wgpu::BlendState {
+                color: mix,
+                alpha: wgpu::BlendComponent::REPLACE,
+            },
         );
         let dummy_bloom_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("dummy bloom"),
@@ -1813,6 +1839,7 @@ impl Renderer {
             bloom_settings: scene.bloom,
             bloom_prefilter_pipeline,
             bloom_blur_pipeline,
+            bloom_up_pipeline,
             bloom_layout,
             bloom_sampler,
             bloom: None,
@@ -1908,6 +1935,12 @@ impl Renderer {
                 .as_ref()
                 .map(|lighting| lighting.points.clone())
                 .unwrap_or_default(),
+            volume_groups: scene
+                .lighting
+                .as_ref()
+                .map(|l| l.volume_groups.clone())
+                .unwrap_or_default(),
+            visible_volume_offsets: Vec::new(),
             volume_lights: scene
                 .lighting
                 .as_ref()
@@ -2015,18 +2048,19 @@ impl Renderer {
                 instance
             })
             .collect();
-        let volume_data: Vec<LightInstance> = self
-            .volume_lights
-            .iter()
-            .filter(|light| visible_light(light))
-            .map(|light| {
+        self.visible_volume_offsets.clear();
+        self.visible_volume_offsets.push(0);
+        let mut volume_data = Vec::new();
+        for light in &self.volume_lights {
+            if visible_light(light) {
                 let mut instance = LightInstance::new(light);
                 for channel in &mut instance.color[..3] {
                     *channel *= settings.light_intensity;
                 }
-                instance
-            })
-            .collect();
+                volume_data.push(instance);
+            }
+            self.visible_volume_offsets.push(volume_data.len() as u32);
+        }
         self.light_count = point_data.len() as u32;
         self.volume_count = volume_data.len() as u32;
         self.visible_types = words;
@@ -2077,7 +2111,10 @@ impl Renderer {
                 .as_ref()
                 .map_or(0, |w| w.sky_instances.size() + w.flat_instances.size())
             + self.bloom.as_ref().map_or(0, |b| {
-                b.prefilter_uniform.size() + b.blur_h_uniform.size() + b.blur_v_uniform.size()
+                b.prefilter_uniform.size()
+                    + (b.levels.len() - 1) as u64
+                        * 2
+                        * std::mem::size_of::<BloomBlurUniforms>() as u64
             })
             + self.search.buffer_bytes()
             + self.sync_trust.as_ref().map_or(0, |s| s.buffer_bytes())
@@ -2179,6 +2216,36 @@ impl Renderer {
         pass.set_bind_group(3, &self.object_visibility_bind_group, &[]);
     }
 
+    fn draw_with_volumes(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        stage: crate::scene::VolumeStage,
+        range: std::ops::Range<u32>,
+        light_group: &wgpu::BindGroup,
+        lighting: bool,
+        mut draw: impl FnMut(&mut wgpu::RenderPass<'_>, std::ops::Range<u32>),
+    ) {
+        let mut start = range.start;
+        if lighting && self.volume_count > 0 {
+            for group in self
+                .volume_groups
+                .iter()
+                .filter(|group| group.stage == stage)
+            {
+                let end = group.sprite_offset;
+                draw(pass, start..end);
+                let offsets = &self.visible_volume_offsets;
+                let lights =
+                    offsets[group.lights.start as usize]..offsets[group.lights.end as usize];
+                if !lights.is_empty() {
+                    self.draw_volume_lights(pass, lights);
+                    self.bind_map(pass, light_group);
+                }
+                start = end;
+            }
+        }
+        draw(pass, start..range.end);
+    }
     fn draw_layer(
         &self,
         layer: MapLayer,
@@ -2187,47 +2254,85 @@ impl Renderer {
         light_group: &wgpu::BindGroup,
         lighting: bool,
     ) {
+        use crate::scene::VolumeStage;
+        let sprites = |pass: &mut wgpu::RenderPass<'_>,
+                       stage,
+                       batch: &SpriteBatch,
+                       range: std::ops::Range<u32>,
+                       show| {
+            self.draw_with_volumes(pass, stage, range, light_group, lighting, |pass, r| {
+                if show {
+                    self.draw_sprites(pass, batch, r);
+                }
+            });
+        };
         match layer {
             MapLayer::Background => {
                 self.bind_map(pass, light_group);
                 pass.set_vertex_buffer(0, self.backdrop.slice(..));
                 pass.draw(0..6, 0..1);
-                self.draw_sprites(pass, &self.below, 0..self.below_wall_splits[0]);
+                sprites(
+                    pass,
+                    VolumeStage::BeforeBackgrounds,
+                    &self.below,
+                    0..self.below_wall_splits[0],
+                    true,
+                );
             }
             MapLayer::ChunkBackgrounds => {
-                if self.show_backgrounds {
-                    self.draw_sprites(pass, &self.backgrounds, 0..self.background_count);
-                }
-                self.draw_sprites(
+                sprites(
                     pass,
+                    VolumeStage::Backgrounds,
+                    &self.backgrounds,
+                    0..self.background_count,
+                    self.show_backgrounds,
+                );
+                sprites(
+                    pass,
+                    VolumeStage::BeforeHoles,
                     &self.below,
                     self.below_wall_splits[0]..self.below_wall_splits[1],
+                    true,
                 );
             }
             MapLayer::Wallhole => {
                 let Some(wallholes) = &self.wallholes else {
                     return;
                 };
-                let pipeline = match self.wallhole_mode {
-                    WallholeMode::Viewport => &wallholes.viewport_pipeline,
-                    WallholeMode::Layer => &wallholes.layer_pipeline,
-                    WallholeMode::Flat => {
+                self.draw_with_volumes(
+                    pass,
+                    VolumeStage::Holes,
+                    0..wallholes.count,
+                    light_group,
+                    lighting,
+                    |pass, range| {
+                        if range.is_empty() {
+                            return;
+                        }
+                        let pipeline = match self.wallhole_mode {
+                            WallholeMode::Viewport => &wallholes.viewport_pipeline,
+                            WallholeMode::Layer => &wallholes.layer_pipeline,
+                            WallholeMode::Flat => {
+                                self.bind_map(pass, light_group);
+                                draw_buffer(pass, Some(&wallholes.flat_instances), range);
+                                return;
+                            }
+                        };
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, self.atlas_bind_group(), &[]);
+                        pass.set_bind_group(1, &wallholes.bind_group, &[]);
+                        draw_buffer(pass, Some(&wallholes.sky_instances), range);
                         self.bind_map(pass, light_group);
-                        draw_buffer(pass, Some(&wallholes.flat_instances), 0..wallholes.count);
-                        return;
-                    }
-                };
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, self.atlas_bind_group(), &[]);
-                pass.set_bind_group(1, &wallholes.bind_group, &[]);
-                draw_buffer(pass, Some(&wallholes.sky_instances), 0..wallholes.count);
-                self.bind_map(pass, light_group);
+                    },
+                );
             }
             MapLayer::BelowObjects => {
-                self.draw_sprites(
+                sprites(
                     pass,
+                    VolumeStage::Below,
                     &self.below,
                     self.below_wall_splits[1]..self.below_count,
+                    true,
                 );
             }
             MapLayer::LiquidBelow => {
@@ -2236,22 +2341,39 @@ impl Renderer {
                 }
             }
             MapLayer::Terrain => {
+                self.draw_with_volumes(
+                    pass,
+                    VolumeStage::AfterLowerLiquids,
+                    0..0,
+                    light_group,
+                    lighting,
+                    |_, _| {},
+                );
                 if self.show_terrain {
                     draw_chunk_blocks(pass, visible);
                 }
             }
             MapLayer::LiquidAbove => {
+                self.draw_with_volumes(
+                    pass,
+                    VolumeStage::BeforeUpperLiquids,
+                    0..0,
+                    light_group,
+                    lighting,
+                    |_, _| {},
+                );
                 if self.show_liquids {
                     self.blit_liquids(pass, light_group, 1);
                 }
             }
             MapLayer::AboveObjects => {
-                self.draw_sprites(pass, &self.above, 0..self.above_count);
-            }
-            MapLayer::VolumeLights => {
-                if lighting && self.volume_count > 0 {
-                    self.draw_volume_lights(pass);
-                }
+                sprites(
+                    pass,
+                    VolumeStage::Above,
+                    &self.above,
+                    0..self.above_count,
+                    true,
+                );
             }
             MapLayer::SyncTrust => {
                 if self.show_sync_trust
@@ -2280,11 +2402,17 @@ impl Renderer {
         view: &wgpu::TextureView,
         camera: &ViewCamera,
     ) {
-        self.draw_region(encoder, view, camera, camera, true);
+        self.draw_region(encoder, view, camera, camera, false);
     }
 
-    /// Use a single light-map coordinate system for every full-layer tile. Screen-space
-    /// bloom is omitted, while all world-space layers and pointwise post effects are shared.
+    pub fn bloom_enabled(&self) -> bool {
+        self.post_enabled
+            && self.post_bloom
+            && self.post_bloom_scale > 0.
+            && self.bloom_settings.is_some()
+    }
+
+    /// Use a single light-map coordinate system for every full-layer tile. The overlapping tile includes the bloom filter footprint.
     pub fn draw_full_tile(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2292,7 +2420,7 @@ impl Renderer {
         tile: &ViewCamera,
         whole_layer: &ViewCamera,
     ) {
-        self.draw_region(encoder, view, tile, whole_layer, false);
+        self.draw_region(encoder, view, tile, whole_layer, true);
     }
 
     fn draw_region(
@@ -2301,16 +2429,28 @@ impl Renderer {
         view: &wgpu::TextureView,
         camera: &ViewCamera,
         light_camera: &ViewCamera,
-        allow_bloom: bool,
+        full_export: bool,
     ) {
         let width = camera.viewport[0].max(0.0).round() as u32;
         let height = camera.viewport[1].max(0.0).round() as u32;
         if width == 0 || height == 0 {
             return;
         }
-        let bloom_enabled = allow_bloom && self.post_enabled && self.post_bloom;
+        let bloom_enabled = self.bloom_enabled();
         if bloom_enabled {
-            self.ensure_bloom(width, height);
+            // The last partial export tile must use the same sampling grid as the first.
+            let alignment = if full_export {
+                light_camera
+                    .viewport
+                    .map(|n| (n as u32).trailing_zeros())
+                    .into_iter()
+                    .min()
+                    .unwrap()
+            } else {
+                4
+            };
+            let levels = alignment.clamp(1, crate::export::BLOOM_LEVELS);
+            self.ensure_bloom(width, height, levels);
         }
         self.search.update(
             &self.device,
@@ -2430,15 +2570,13 @@ impl Renderer {
                 },
             }),
         );
-        // Single-scale approximation: the exported intensity is tuned for the
-        // six-mip URP chain, so the one-scale bloom is scaled down to match.
         let (bloom_scale, bloom_enabled) =
             if bloom_enabled && let Some(settings) = &self.bloom_settings {
                 (
                     [
-                        settings.intensity * settings.tint[0] * 0.25 * self.post_bloom_scale,
-                        settings.intensity * settings.tint[1] * 0.25 * self.post_bloom_scale,
-                        settings.intensity * settings.tint[2] * 0.25 * self.post_bloom_scale,
+                        settings.intensity * settings.tint[0] * self.post_bloom_scale,
+                        settings.intensity * settings.tint[1] * self.post_bloom_scale,
+                        settings.intensity * settings.tint[2] * self.post_bloom_scale,
                     ],
                     1.0,
                 )
@@ -2456,7 +2594,7 @@ impl Renderer {
         let bloom_view = self
             .bloom
             .as_ref()
-            .map_or(&self.dummy_bloom_view, |bloom| &bloom.view_a);
+            .map_or(&self.dummy_bloom_view, |bloom| &bloom.levels[0].view);
         let post_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("post bind group"),
             layout: &self.post_layout,
@@ -2515,96 +2653,100 @@ impl Renderer {
         self.search.draw(&mut post_pass, &self.queue, camera);
     }
 
-    fn ensure_bloom(&mut self, width: u32, height: u32) {
-        let Some(settings) = self.bloom_settings else {
-            self.bloom = None;
-            return;
-        };
-        let width = (width / 2).max(1);
-        let height = (height / 2).max(1);
+    fn bloom_binding(&self, uniform: &wgpu::Buffer, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bloom input"),
+            layout: &self.bloom_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.bloom_sampler),
+                },
+            ],
+        })
+    }
+
+    fn ensure_bloom(&mut self, width: u32, height: u32, levels: u32) {
+        let settings = self.bloom_settings.unwrap();
+        let count = levels
+            .min(settings.iterations)
+            .min(width.min(height).ilog2().max(1));
         if self
             .bloom
             .as_ref()
-            .is_some_and(|bloom| bloom.width == width && bloom.height == height)
+            .is_some_and(|b| (b.width, b.height, b.levels.len()) == (width, height, count as usize))
         {
             return;
         }
-        let make = |label: &str| {
-            self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: SCENE_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
+        let uniform = |data: &[u8]| {
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("bloom parameters"),
+                    contents: data,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
         };
-        let texture_a = make("bloom a");
-        let texture_b = make("bloom b");
-        let view_a = texture_a.create_view(&wgpu::TextureViewDescriptor::default());
-        let view_b = texture_b.create_view(&wgpu::TextureViewDescriptor::default());
-        let prefilter_uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bloom prefilter uniforms"),
-            size: std::mem::size_of::<BloomPrefilterUniforms>() as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let blur_h_uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bloom blur h uniforms"),
-            size: std::mem::size_of::<BloomBlurUniforms>() as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let blur_v_uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bloom blur v uniforms"),
-            size: std::mem::size_of::<BloomBlurUniforms>() as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let spacing = 1.0 + 2.0 * settings.scatter;
-        self.queue.write_buffer(
-            &prefilter_uniform,
-            0,
-            bytemuck::bytes_of(&BloomPrefilterUniforms {
-                threshold: settings.threshold,
-                knee: settings.knee,
-                clamp: settings.clamp,
-                _padding: 0.0,
-            }),
-        );
-        self.queue.write_buffer(
-            &blur_h_uniform,
-            0,
-            bytemuck::bytes_of(&BloomBlurUniforms {
-                offset: [spacing / width as f32, 0.0],
-                _padding: [0.0, 0.0],
-            }),
-        );
-        self.queue.write_buffer(
-            &blur_v_uniform,
-            0,
-            bytemuck::bytes_of(&BloomBlurUniforms {
-                offset: [0.0, spacing / height as f32],
-                _padding: [0.0, 0.0],
-            }),
-        );
+        let prefilter_uniform = uniform(bytemuck::bytes_of(&BloomPrefilterUniforms {
+            threshold: settings.threshold,
+            knee: settings.knee,
+            clamp: settings.clamp,
+            _padding: 0.,
+        }));
+        let mut pyramid: Vec<BloomLevel> = Vec::new();
+        for level in 1..=count {
+            let (w, h) = ((width >> level).max(1), (height >> level).max(1));
+            let view = || {
+                self.device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("bloom level"),
+                        size: wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: SCENE_FORMAT,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            };
+            let output = view();
+            let blur = pyramid.last().map(|previous| {
+                let step = |offset| {
+                    uniform(bytemuck::bytes_of(&BloomBlurUniforms {
+                        offset,
+                        _padding: [0.; 2],
+                    }))
+                };
+                let scratch = view();
+                let x = step([1. / w as f32, 0.]);
+                let y = step([0., 1. / h as f32]);
+                BloomBlur {
+                    horizontal: self.bloom_binding(&x, &previous.view),
+                    vertical: self.bloom_binding(&y, &scratch),
+                    upsample: self.bloom_binding(&x, &output),
+                    scratch,
+                }
+            });
+            pyramid.push(BloomLevel { view: output, blur });
+        }
         self.bloom = Some(BloomGpu {
             width,
             height,
-            _texture_a: texture_a,
-            view_a,
-            _texture_b: texture_b,
-            view_b,
+            levels: pyramid,
             prefilter_uniform,
-            blur_h_uniform,
-            blur_v_uniform,
         });
     }
 
@@ -2612,100 +2754,69 @@ impl Renderer {
         let Some(bloom) = &self.bloom else {
             return;
         };
-        let prefilter_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bloom prefilter bind group"),
-            layout: &self.bloom_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: bloom.prefilter_uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.bloom_sampler),
-                },
-            ],
-        });
-        let blur_h_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bloom blur h bind group"),
-            layout: &self.bloom_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: bloom.blur_h_uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&bloom.view_a),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.bloom_sampler),
-                },
-            ],
-        });
-        let blur_v_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bloom blur v bind group"),
-            layout: &self.bloom_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: bloom.blur_v_uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&bloom.view_b),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.bloom_sampler),
-                },
-            ],
-        });
-        let draw = |encoder: &mut wgpu::CommandEncoder,
-                    view: &wgpu::TextureView,
-                    pipeline: &wgpu::RenderPipeline,
-                    bind_group: &wgpu::BindGroup| {
-            let attachment = Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            });
+        let scatter = f64::from(self.bloom_settings.unwrap().scatter);
+        let mut draw = |view: &wgpu::TextureView,
+                        pipeline: &wgpu::RenderPipeline,
+                        group: &wgpu::BindGroup,
+                        merge: bool| {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom pass"),
-                color_attachments: &[attachment],
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: if merge {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                        },
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
                 ..Default::default()
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
+            if merge {
+                pass.set_blend_constant(wgpu::Color {
+                    r: scatter,
+                    g: scatter,
+                    b: scatter,
+                    a: 1.,
+                });
+            }
+            pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         };
         draw(
-            encoder,
-            &bloom.view_a,
+            &bloom.levels[0].view,
             &self.bloom_prefilter_pipeline,
-            &prefilter_group,
+            &self.bloom_binding(&bloom.prefilter_uniform, scene_view),
+            false,
         );
-        draw(
-            encoder,
-            &bloom.view_b,
-            &self.bloom_blur_pipeline,
-            &blur_h_group,
-        );
-        draw(
-            encoder,
-            &bloom.view_a,
-            &self.bloom_blur_pipeline,
-            &blur_v_group,
-        );
+        for level in &bloom.levels[1..] {
+            let blur = level.blur.as_ref().unwrap();
+            draw(
+                &blur.scratch,
+                &self.bloom_blur_pipeline,
+                &blur.horizontal,
+                false,
+            );
+            draw(
+                &level.view,
+                &self.bloom_blur_pipeline,
+                &blur.vertical,
+                false,
+            );
+        }
+        for pair in bloom.levels.windows(2).rev() {
+            draw(
+                &pair[0].view,
+                &self.bloom_up_pipeline,
+                &pair[1].blur.as_ref().unwrap().upsample,
+                true,
+            );
+        }
     }
 
     fn ensure_scene_target(&mut self, width: u32, height: u32) {
@@ -2990,7 +3101,7 @@ impl Renderer {
         pass.set_bind_group(3, &self.object_visibility_bind_group, &[]);
     }
 
-    fn draw_volume_lights(&self, pass: &mut wgpu::RenderPass<'_>) {
+    fn draw_volume_lights(&self, pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<u32>) {
         let (Some(bind_group), Some(instances)) = (
             self.volume_bind_group.as_ref(),
             self.volume_instances.as_ref(),
@@ -3000,7 +3111,7 @@ impl Renderer {
         pass.set_pipeline(&self.volume_pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.set_vertex_buffer(0, instances.slice(..));
-        pass.draw(0..6, 0..self.volume_count);
+        pass.draw(0..6, range);
     }
 
     fn visible_chunks(&self, camera: &ViewCamera) -> Vec<&ChunkGpu> {
@@ -3088,6 +3199,8 @@ fn create_fullscreen_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     target_format: wgpu::TextureFormat,
+    entry: &str,
+    blend: wgpu::BlendState,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("fullscreen pipeline"),
@@ -3103,11 +3216,11 @@ fn create_fullscreen_pipeline(
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_main"),
+            entry_point: Some(entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: target_format,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

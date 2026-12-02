@@ -315,6 +315,12 @@ fn full_export_tiles_match_one_lit_frame_and_leave_view_bloom_enabled() {
         ambient: [0.35; 3],
         points: vec![light],
         volumes: vec![light],
+        volume_groups: vec![crate::scene::VolumeGroup {
+            layer: 1,
+            stage: crate::scene::VolumeStage::Above,
+            sprite_offset: scene.above.len() as u32,
+            lights: 0..1,
+        }],
         falloff_width: 16,
         falloff_height: 2,
         falloff_srgb: false,
@@ -332,7 +338,36 @@ fn full_export_tiles_match_one_lit_frame_and_leave_view_bloom_enabled() {
         intensity: 2.,
         tint: [1.; 3],
         scatter: 0.5,
+        iterations: 4,
     });
+    // Two overlapping lights on either side of an opaque foreground sprite.
+    let test_center = [1024., 1024.];
+    let cut = scene.above.len() as u32;
+    scene.above.push(crate::scene::Instance {
+        center: test_center,
+        axis_x: [2., 0.],
+        axis_y: [0., 2.],
+        uv: scene.white_uv,
+        color: [0., 0., 0., 1.],
+        ..Default::default()
+    });
+    let lighting = scene.lighting.as_mut().unwrap();
+    for (channel, offset) in [(0, cut), (1, cut + 1)] {
+        let mut color = [0., 0., 0., 1.];
+        color[channel] = 1.;
+        let start = lighting.volumes.len() as u32;
+        lighting.volumes.push(PointLight {
+            center: test_center,
+            color,
+            ..light
+        });
+        lighting.volume_groups.push(crate::scene::VolumeGroup {
+            layer: i64::from(channel as i32 + 1),
+            stage: crate::scene::VolumeStage::Above,
+            sprite_offset: offset,
+            lights: start..start + 1,
+        });
+    }
     let mut renderer = match HeadlessRenderer::new(&scene) {
         Ok(renderer) => renderer,
         Err(HeadlessError::Adapter(message) | HeadlessError::Device(message)) => {
@@ -341,7 +376,18 @@ fn full_export_tiles_match_one_lit_frame_and_leave_view_bloom_enabled() {
         }
         Err(error) => panic!("{error}"),
     };
-    let camera = ViewCamera::new([0., 0.], 8., [256., 192.]);
+    renderer.set_post_enabled(false);
+    let ordering = renderer
+        .render(64, 64, &ViewCamera::new(test_center, 8., [64., 64.]))
+        .unwrap();
+    let pixel = |x| &ordering[(32 * 64 + x) * 4..][..3];
+    let inside = pixel(32usize);
+    let outside = pixel(53usize);
+    assert!(
+        inside[0] < 5 && inside[1] > 80 && outside[0] > 80,
+        "volume order: {inside:?} {outside:?}"
+    );
+    let camera = ViewCamera::new([0., 0.], 8., [512., 384.]);
     let mut settings = ViewSettings::default();
     settings.post.posterize_steps = Some(56);
     settings.post.brightness = Some(0.21);
@@ -353,36 +399,37 @@ fn full_export_tiles_match_one_lit_frame_and_leave_view_bloom_enabled() {
         settings.lighting = lighting;
         settings.post.bloom = false;
         renderer.renderer.apply(&settings);
-        let expected = renderer.render(256, 192, &camera).unwrap();
+        let expected = renderer.render(512, 384, &camera).unwrap();
         if let Some(lit) = previous.replace(expected.clone()) {
             assert!(lit != expected, "lighting should affect the reference");
         }
         settings.post.bloom = true;
         renderer.renderer.apply(&settings);
+        let with_bloom = renderer.render(512, 384, &camera).unwrap();
         let mut stitched = vec![0u8; expected.len()];
         // Asymmetric cuts exercise both axes and camera origins between light-map texels.
-        for (y, h) in [(0u32, 91u32), (91, 101)] {
-            for (x, w) in [(0u32, 113u32), (113, 143)] {
-                let tile = crate::export::ExportTile::new(&camera, x, y, w, h);
+        for (y, h) in [(0u32, 181u32), (181, 203)] {
+            for (x, w) in [(0u32, 249u32), (249, 263)] {
+                let tile = crate::export::ExportTile::new(&camera, x, y, w, h, true);
                 let [rw, rh] = tile.camera.viewport.map(|v| v as u32);
                 let data = renderer
                     .render_region(rw, rh, &tile.camera, Some(&camera))
                     .unwrap();
                 for row in 0..h {
                     let from = ((row + tile.crop[1]) * rw + tile.crop[0]) as usize * 4;
-                    let to = ((row + y) * 256 + x) as usize * 4;
+                    let to = ((row + y) * 512 + x) as usize * 4;
                     stitched[to..to + w as usize * 4]
                         .copy_from_slice(&data[from..from + w as usize * 4]);
                 }
             }
         }
-        let changed = expected
+        let changed = with_bloom
             .iter()
             .zip(&stitched)
             .filter(|(a, b)| a.abs_diff(**b) > 2)
             .count();
         assert!(changed < 32, "{changed} channels differ after stitching");
-        let view = renderer.render(256, 192, &camera).unwrap();
+        let view = renderer.render(512, 384, &camera).unwrap();
         assert!(
             expected
                 .iter()

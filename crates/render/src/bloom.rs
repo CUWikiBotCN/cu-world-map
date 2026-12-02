@@ -10,6 +10,7 @@ pub struct BloomSettings {
     pub intensity: f32,
     pub tint: [f32; 3],
     pub scatter: f32,
+    pub iterations: u32,
 }
 
 impl BloomSettings {
@@ -47,6 +48,9 @@ impl BloomSettings {
             clamp: number(parameters, "clamp").unwrap_or(65472.0),
             intensity,
             tint,
+            iterations: number(parameters, "maxIterations")
+                .unwrap_or(6.)
+                .clamp(1., 16.) as u32,
             scatter: 0.05 + 0.9 * number(parameters, "scatter").unwrap_or(0.7),
         })
     }

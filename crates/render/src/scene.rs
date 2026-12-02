@@ -43,10 +43,32 @@ pub struct Lighting {
     pub ambient: [f32; 3],
     pub points: Vec<PointLight>,
     pub volumes: Vec<PointLight>,
+    pub volume_groups: Vec<VolumeGroup>,
     pub falloff_width: u32,
     pub falloff_height: u32,
     pub falloff_srgb: bool,
     pub falloff_pixels: Vec<u8>,
+}
+
+/// Position of a volume pass in the sorted sprite sequence.
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum VolumeStage {
+    BeforeBackgrounds,
+    Backgrounds,
+    BeforeHoles,
+    Holes,
+    Below,
+    AfterLowerLiquids,
+    BeforeUpperLiquids,
+    Above,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct VolumeGroup {
+    pub layer: i64,
+    pub stage: VolumeStage,
+    pub sprite_offset: u32,
+    pub lights: std::ops::Range<u32>,
 }
 
 #[repr(C)]
@@ -439,7 +461,7 @@ fn build_scene_inner(
             .and_then(|renderer| renderer.get("material"))
             .and_then(Value::as_str),
     );
-    let lighting = build_lighting(
+    let mut lighting = build_lighting(
         export,
         world,
         objects,
@@ -1225,6 +1247,46 @@ fn build_scene_inner(
     below.sort_by_key(|item| (item.key, item.tie));
     above.sort_by_key(|item| (item.key, item.tie));
     let below_wall_splits = below_wall_splits(&below, &backgrounds, &wallhole_records);
+
+    if let Some(lighting) = &mut lighting {
+        for group in &mut lighting.volume_groups {
+            let layer = group.layer;
+            let cut =
+                |items: &[SortedInstance]| items.partition_point(|item| item.key.0 <= layer) as u32;
+            (group.stage, group.sprite_offset) = if layer >= block_sort.0 {
+                if liquid_sorts.iter().any(|key| key.0 > layer) && cut(&above) == 0 {
+                    (VolumeStage::BeforeUpperLiquids, 0)
+                } else {
+                    (VolumeStage::Above, cut(&above))
+                }
+            } else if backgrounds.first().is_some_and(|bg| bg.key.0 > layer) {
+                (
+                    VolumeStage::BeforeBackgrounds,
+                    cut(&below).min(below_wall_splits[0]),
+                )
+            } else if cut(&backgrounds) < backgrounds.len() as u32 {
+                (VolumeStage::Backgrounds, cut(&backgrounds))
+            } else if wallhole_records.first().is_some_and(|h| h.key.0 > layer) {
+                (
+                    VolumeStage::BeforeHoles,
+                    cut(&below).clamp(below_wall_splits[0], below_wall_splits[1]),
+                )
+            } else if wallhole_records.last().is_some_and(|h| h.key.0 > layer) {
+                (
+                    VolumeStage::Holes,
+                    wallhole_records.partition_point(|h| h.key.0 <= layer) as u32,
+                )
+            } else if cut(&below) == below.len() as u32
+                && liquid_sorts
+                    .iter()
+                    .any(|sort| sort.0 <= layer && *sort <= block_sort)
+            {
+                (VolumeStage::AfterLowerLiquids, 0)
+            } else {
+                (VolumeStage::Below, cut(&below).max(below_wall_splits[1]))
+            };
+        }
+    }
 
     timer.mark("tilemaps_sort");
     let records_by_index: HashMap<u32, &ObjectRecord> = objects
@@ -3077,7 +3139,7 @@ fn build_lighting(
 
     let mut ambient = [0.0f32; 3];
     let mut points = Vec::new();
-    let mut volumes = Vec::new();
+    let mut by_layer = BTreeMap::<i64, Vec<PointLight>>::new();
     for object in objects {
         if !active.get(&object.id).copied().unwrap_or(false)
             || !OBJECT_CATEGORIES.contains(&object.category.as_str())
@@ -3136,7 +3198,23 @@ fn build_lighting(
                         && let Some(volume) =
                             component.volume_intensity.filter(|value| *value > 0.0)
                     {
-                        volumes.push(PointLight {
+                        // Older exports lack the target list and used a final additive pass.
+                        let layer = match &component.sorting_layers {
+                            None => i64::MAX,
+                            Some(ids) => {
+                                let Some(value) = world
+                                    .sorting_layers
+                                    .iter()
+                                    .filter(|layer| ids.contains(&layer.id))
+                                    .map(|layer| layer.value)
+                                    .max()
+                                else {
+                                    continue;
+                                };
+                                value
+                            }
+                        };
+                        by_layer.entry(layer).or_default().push(PointLight {
                             color: [value[0] * volume, value[1] * volume, value[2] * volume, 1.0],
                             ..light
                         });
@@ -3147,7 +3225,20 @@ fn build_lighting(
         }
     }
 
+    let mut volumes = Vec::new();
+    let mut volume_groups = Vec::new();
+    for (layer, members) in by_layer {
+        let start = volumes.len() as u32;
+        volumes.extend(members);
+        volume_groups.push(VolumeGroup {
+            layer,
+            stage: VolumeStage::Above,
+            sprite_offset: 0,
+            lights: start..volumes.len() as u32,
+        });
+    }
     Ok(Some(Lighting {
+        volume_groups,
         ambient,
         points,
         volumes,

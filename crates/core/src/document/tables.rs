@@ -257,6 +257,8 @@ pub struct Component {
     #[serde(default)]
     pub volume_enabled: bool,
     #[serde(default)]
+    pub sorting_layers: Option<Vec<i64>>,
+    #[serde(default)]
     pub volume_intensity: Option<f32>,
     #[serde(default)]
     pub derived: Option<Derived>,
