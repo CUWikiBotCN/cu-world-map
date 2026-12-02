@@ -925,7 +925,7 @@ impl Renderer {
                     size: wgpu::Extent3d {
                         width: 256,
                         height: 256,
-                        depth_or_array_layers: 8,
+                        depth_or_array_layers: 10,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
@@ -934,12 +934,12 @@ impl Renderer {
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
-                let white = vec![255u8; 256 * 256 * 4];
-                for layer in 0..8 {
-                    let pixels = liquids
-                        .layers
-                        .get(layer)
-                        .map_or(&white, |texture| &texture.pixels);
+                for (layer, source) in liquids
+                    .layers
+                    .iter()
+                    .chain(std::iter::once(&liquids.mask))
+                    .enumerate()
+                {
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &texture,
@@ -951,11 +951,7 @@ impl Renderer {
                             },
                             aspect: wgpu::TextureAspect::All,
                         },
-                        if layer == 7 {
-                            &liquids.mask.pixels
-                        } else {
-                            pixels
-                        },
+                        &source.pixels,
                         wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(256 * 4),

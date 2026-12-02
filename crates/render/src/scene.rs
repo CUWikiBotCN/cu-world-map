@@ -147,7 +147,7 @@ pub struct LiquidTexture {
 }
 
 pub struct LiquidTextures {
-    /// Seven 256x256 sRGB textures, one per liquid type.
+    /// Liquid base textures (0–6), followed by magma distortion and emission.
     pub layers: Vec<LiquidTexture>,
     /// LIQUIDCIRCLE alpha mask, or white when the export lacks it.
     pub mask: LiquidTexture,
@@ -2325,26 +2325,46 @@ fn build_liquid_textures(
             .or_insert_with(|| load_liquid_image(export, png, warnings))
             .clone()
     };
-    let mut layers = Vec::with_capacity(7);
+    let mut layers = Vec::with_capacity(9);
     for (index, liquid) in liquids.iter().enumerate().take(7) {
         let material = liquid.material.as_ref().and_then(|key| materials.get(key));
         let wanted = LIQUID_TEXTURE_NAMES[index];
         let key = material_texture_by_name(material, wanted);
-        let pixels = key
+        let mut texture = key
+            .as_deref()
+            .and_then(texture_png)
+            .and_then(|png| load(png, warnings));
+        if index == 5
+            && let Some(pixels) = texture.as_mut()
+            && let Some(tint) = liquid.start_color
+            && tint != [1.0; 4]
+        {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                for (channel, scale) in pixel.iter_mut().zip(tint) {
+                    *channel = (f32::from(*channel) * scale).round() as u8;
+                }
+            }
+        }
+        let pixels = texture.unwrap_or_else(|| {
+            let color = liquid_color(export, liquid, warnings);
+            let rgba = color.map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
+            image::RgbaImage::from_pixel(256, 256, image::Rgba(rgba)).into_raw()
+        });
+        layers.push(LiquidTexture { pixels });
+    }
+    layers.resize_with(7, || LiquidTexture {
+        pixels: vec![255; 256 * 256 * 4],
+    });
+    let magma = liquids
+        .get(5)
+        .and_then(|liquid| materials.get(liquid.material.as_ref()?));
+    // 149 sRGB decodes to the neutral 0.3 distortion value. White preserves full emission.
+    for (name, fallback) in [("magmaPerlin", 149), ("magmaEmmisMap", 255)] {
+        let pixels = material_texture_by_name(magma, name)
             .as_deref()
             .and_then(texture_png)
             .and_then(|png| load(png, warnings))
-            .or_else(|| {
-                let color = liquid_color(export, liquid, warnings);
-                let rgba = [
-                    (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
-                ];
-                Some(image::RgbaImage::from_pixel(256, 256, image::Rgba(rgba)).into_raw())
-            })
-            .unwrap_or_else(|| vec![255; 256 * 256 * 4]);
+            .unwrap_or_else(|| vec![fallback; 256 * 256 * 4]);
         layers.push(LiquidTexture { pixels });
     }
     let mask = liquids

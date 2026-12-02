@@ -75,7 +75,13 @@ fn sample_liquid(layer: i32, uv: vec2<f32>, mirror: bool) -> vec4<f32> {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let mask = sample_liquid(7, in.local, true).a;
+    let span = max(uniforms.light_rect.zw - uniforms.light_rect.xy, vec2<f32>(1e-6, 1e-6));
+    let light_uv = vec2<f32>(
+        (in.world.x - uniforms.light_rect.x) / span.x,
+        1.0 - (in.world.y - uniforms.light_rect.y) / span.y,
+    );
+    let light = textureSample(light_map, light_sampler, light_uv);
+    let mask = sample_liquid(9, in.local, true).a;
     let screen_size = max(uniforms.params.yz, vec2<f32>(1.0, 1.0));
     let screen_uv = vec2<f32>(
         in.world.x / screen_size.x,
@@ -111,9 +117,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             alpha = 0.65 + 0.35 * c.b;
         }
         case 5u: {
-            let c = sample_liquid(5, in.world * vec2<f32>(0.025, 0.025), false);
-            rgb = c.rgb;
-            alpha = 1.0;
+            let noise = sample_liquid(7, in.world * vec2<f32>(0.01, 0.015), false).r;
+            let uv = in.world * 0.025 + vec2<f32>((noise - 0.3) * 0.18) + vec2<f32>(0.8, 0.0);
+            let base = sample_liquid(5, uv, true);
+            let emission = sample_liquid(8, uv, false).rgb;
+            let factor = select(vec3<f32>(1.0), max(light.rgb, emission), uniforms.params.x > 0.5);
+            return vec4<f32>(base.rgb * factor, base.a);
         }
         default: {
             let c = sample_liquid(6, in.world * vec2<f32>(0.035, 0.035), false);
@@ -126,12 +135,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (in.kind < 5u) {
         alpha *= mask;
     }
-    let span = max(uniforms.light_rect.zw - uniforms.light_rect.xy, vec2<f32>(1e-6, 1e-6));
-    let light_uv = vec2<f32>(
-        (in.world.x - uniforms.light_rect.x) / span.x,
-        1.0 - (in.world.y - uniforms.light_rect.y) / span.y,
-    );
-    let light = textureSample(light_map, light_sampler, light_uv);
     let use_light = ((in.flags & 2u) != 0u) && (uniforms.params.x > 0.5);
     let factor = select(vec3<f32>(1.0, 1.0, 1.0), light.rgb, use_light);
     return vec4<f32>(rgb * factor, alpha);
