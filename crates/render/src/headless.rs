@@ -175,7 +175,8 @@ fn flat_liquids_draw_visible_pixels() {
     settings.liquids.enabled = false;
     renderer.renderer.apply(&settings);
     let hidden = renderer.render(256, 256, &camera).unwrap();
-    assert!(flat.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]));
+    let (pixels, _) = flat.as_chunks::<4>();
+    assert!(pixels.iter().any(|p| p[..3] != [0, 0, 0]));
     assert!(
         flat != hidden,
         "flat liquids should contribute to the frame"
