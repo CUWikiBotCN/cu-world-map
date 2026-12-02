@@ -158,8 +158,7 @@ pub struct Renderer {
     light_uniform: wgpu::Buffer,
     volume_uniform: wgpu::Buffer,
     _atlas: wgpu::Texture,
-    _sampler: wgpu::Sampler,
-    _sampler_pixel: wgpu::Sampler,
+    tiled_bindings: Vec<[wgpu::BindGroup; 2]>,
     bind_group_pixel: wgpu::BindGroup,
     pixel_sampler: bool,
     _falloff: Option<wgpu::Texture>,
@@ -178,14 +177,14 @@ pub struct Renderer {
     layers: Vec<MapLayer>,
     chunks: Vec<ChunkGpu>,
     backdrop: wgpu::Buffer,
-    backgrounds: Option<wgpu::Buffer>,
+    backgrounds: SpriteBatch,
     background_count: u32,
     wallholes: Option<WallHoleGpu>,
     wallhole_mode: WallholeMode,
-    below: Option<wgpu::Buffer>,
+    below: SpriteBatch,
     below_count: u32,
     below_wall_splits: [u32; 2],
-    above: Option<wgpu::Buffer>,
+    above: SpriteBatch,
     above_count: u32,
     host_synced: Option<wgpu::Buffer>,
     sync_trust: Option<crate::sync_trust::SyncTrustLayer>,
@@ -442,72 +441,15 @@ impl Renderer {
         scene: &Scene,
         target_format: wgpu::TextureFormat,
     ) -> Self {
-        let atlas_size = wgpu::Extent3d {
-            width: scene.atlas_width.max(1),
-            height: scene.atlas_height.max(1),
-            depth_or_array_layers: 1,
-        };
-        let mip_level_count = 32 - atlas_size.width.max(atlas_size.height).leading_zeros();
-        let atlas = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sprite atlas"),
-            size: atlas_size,
-            mip_level_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        // Each mip level is a 2×2 box filter of the previous one. Resizing every level
-        // from the base image with a Triangle filter cost ~290 ms natively for L4's
-        // 2048² atlas (more in wasm); the chained box filter is a few milliseconds.
-        let mut previous: Option<(Vec<u8>, u32, u32)> = None;
-        for level in 0..mip_level_count {
-            let width = (atlas_size.width >> level).max(1);
-            let height = (atlas_size.height >> level).max(1);
-            let next = previous.as_ref().map(|(pixels, src_width, src_height)| {
-                downsample_rgba(pixels, *src_width, *src_height, width, height)
-            });
-            let pixels = next.as_deref().unwrap_or(&scene.atlas_pixels);
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &atlas,
-                    mip_level: level,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            if level + 1 < mip_level_count {
-                previous = Some((
-                    next.unwrap_or_else(|| scene.atlas_pixels.clone()),
-                    width,
-                    height,
-                ));
-            }
-        }
-        let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("sprite sampler"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-
+        let atlas = mip_texture(
+            device,
+            queue,
+            "sprite atlas",
+            scene.atlas_width,
+            scene.atlas_height,
+            &scene.atlas_pixels,
+        );
+        let atlas_view = atlas.create_view(&Default::default());
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("map uniforms"),
             size: std::mem::size_of::<Uniforms>() as wgpu::BufferAddress,
@@ -558,54 +500,58 @@ impl Renderer {
                 },
             ],
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("map bind group"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&atlas_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-
-        let sampler_pixel = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("sprite sampler pixel"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-        let bind_group_pixel = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("map bind group pixel"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&atlas_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler_pixel),
-                },
-            ],
-        });
-
+        let make_samplers = |address| {
+            [false, true].map(|pixel| {
+                device.create_sampler(&wgpu::SamplerDescriptor {
+                    mag_filter: wgpu::FilterMode::Nearest,
+                    min_filter: if pixel {
+                        wgpu::FilterMode::Nearest
+                    } else {
+                        wgpu::FilterMode::Linear
+                    },
+                    mipmap_filter: if pixel {
+                        wgpu::MipmapFilterMode::Nearest
+                    } else {
+                        wgpu::MipmapFilterMode::Linear
+                    },
+                    address_mode_u: address,
+                    address_mode_v: address,
+                    ..Default::default()
+                })
+            })
+        };
+        let bind = |view: &wgpu::TextureView, samplers: &[wgpu::Sampler; 2]| {
+            samplers.each_ref().map(|sampler| {
+                map_binding(device, &bind_group_layout, &uniform_buffer, view, sampler)
+            })
+        };
+        let [bind_group, bind_group_pixel] =
+            bind(&atlas_view, &make_samplers(wgpu::AddressMode::ClampToEdge));
+        let repeat_samplers = make_samplers(wgpu::AddressMode::Repeat);
+        let mut tiled_bindings = Vec::new();
+        let mut tiles = std::collections::HashMap::new();
+        let mut upload_sprites = |label, instances: &[Instance]| {
+            SpriteBatch::upload(device, label, instances, |uv| {
+                let rect = atlas_rect(uv, scene.atlas_width, scene.atlas_height);
+                *tiles.entry(rect).or_insert_with(|| {
+                    let [x, y, width, height] = rect;
+                    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+                    for row in y..y + height {
+                        let offset = ((row * scene.atlas_width + x) * 4) as usize;
+                        pixels.extend_from_slice(
+                            &scene.atlas_pixels[offset..offset + width as usize * 4],
+                        );
+                    }
+                    let tile = mip_texture(device, queue, "tiled sprite", width, height, &pixels);
+                    let index = tiled_bindings.len();
+                    tiled_bindings.push(bind(
+                        &tile.create_view(&Default::default()),
+                        &repeat_samplers,
+                    ));
+                    index
+                })
+            })
+        };
         let visibility_words = scene.types.len().div_ceil(32).max(1);
         let visibility_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("type visibility bits"),
@@ -1662,8 +1608,8 @@ impl Renderer {
                 liquid_above_count: chunk.liquid_above_count,
             })
             .collect();
-        let below = upload_instances(device, "below instances", &scene.below);
-        let above = upload_instances(device, "above instances", &scene.above);
+        let below = upload_sprites("below instances", &scene.below);
+        let above = upload_sprites("above instances", &scene.above);
         let backdrop_instance = Instance {
             center: [0.0, 0.0],
             axis_x: [scene.half_width, 0.0],
@@ -1680,7 +1626,7 @@ impl Renderer {
             contents: bytemuck::bytes_of(&backdrop_instance),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let backgrounds = upload_instances(device, "background instances", &scene.backgrounds);
+        let backgrounds = upload_sprites("background instances", &scene.backgrounds);
         let wallholes = scene
             .wallholes
             .as_ref()
@@ -1911,8 +1857,7 @@ impl Renderer {
             light_uniform: light_uniform_buffer,
             volume_uniform: volume_uniform_buffer,
             _atlas: atlas,
-            _sampler: sampler,
-            _sampler_pixel: sampler_pixel,
+            tiled_bindings,
             bind_group_pixel,
             pixel_sampler: false,
             _falloff: falloff_texture,
@@ -2114,9 +2059,9 @@ impl Renderer {
             &self.backdrop,
         ];
         let optional = [
-            &self.backgrounds,
-            &self.below,
-            &self.above,
+            &self.backgrounds.buffer,
+            &self.below.buffer,
+            &self.above.buffer,
             &self.host_synced,
             &self.light_instances,
             &self.volume_instances,
@@ -2197,6 +2142,35 @@ impl Renderer {
         }
     }
 
+    fn draw_sprites(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        batch: &SpriteBatch,
+        range: std::ops::Range<u32>,
+    ) {
+        let Some(buffer) = &batch.buffer else {
+            return;
+        };
+        if range.is_empty() {
+            return;
+        }
+        pass.set_vertex_buffer(0, buffer.slice(..));
+        for (run, tile) in &batch.runs {
+            let start = run.start.max(range.start);
+            let end = run.end.min(range.end);
+            if start >= end {
+                continue;
+            }
+            let binding = tile.map_or_else(
+                || self.atlas_bind_group(),
+                |id| &self.tiled_bindings[id][usize::from(self.pixel_sampler)],
+            );
+            pass.set_bind_group(0, binding, &[]);
+            pass.draw(0..6, start..end);
+        }
+        pass.set_bind_group(0, self.atlas_bind_group(), &[]);
+    }
+
     fn bind_map(&self, pass: &mut wgpu::RenderPass<'_>, light_group: &wgpu::BindGroup) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, self.atlas_bind_group(), &[]);
@@ -2218,15 +2192,15 @@ impl Renderer {
                 self.bind_map(pass, light_group);
                 pass.set_vertex_buffer(0, self.backdrop.slice(..));
                 pass.draw(0..6, 0..1);
-                draw_buffer(pass, self.below.as_ref(), 0..self.below_wall_splits[0]);
+                self.draw_sprites(pass, &self.below, 0..self.below_wall_splits[0]);
             }
             MapLayer::ChunkBackgrounds => {
                 if self.show_backgrounds {
-                    draw_buffer(pass, self.backgrounds.as_ref(), 0..self.background_count);
+                    self.draw_sprites(pass, &self.backgrounds, 0..self.background_count);
                 }
-                draw_buffer(
+                self.draw_sprites(
                     pass,
-                    self.below.as_ref(),
+                    &self.below,
                     self.below_wall_splits[0]..self.below_wall_splits[1],
                 );
             }
@@ -2250,9 +2224,9 @@ impl Renderer {
                 self.bind_map(pass, light_group);
             }
             MapLayer::BelowObjects => {
-                draw_buffer(
+                self.draw_sprites(
                     pass,
-                    self.below.as_ref(),
+                    &self.below,
                     self.below_wall_splits[1]..self.below_count,
                 );
             }
@@ -2272,7 +2246,7 @@ impl Renderer {
                 }
             }
             MapLayer::AboveObjects => {
-                draw_buffer(pass, self.above.as_ref(), 0..self.above_count);
+                self.draw_sprites(pass, &self.above, 0..self.above_count);
             }
             MapLayer::VolumeLights => {
                 if lighting && self.volume_count > 0 {
@@ -3415,6 +3389,154 @@ fn host_synced_vertices(instances: &[Instance]) -> Vec<OutlineVertex> {
         }
     }
     vertices
+}
+
+fn mip_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    base: &[u8],
+) -> wgpu::Texture {
+    let atlas_size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let mip_level_count = 32 - atlas_size.width.max(atlas_size.height).leading_zeros();
+    let atlas = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: atlas_size,
+        mip_level_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    // Each mip level is a 2×2 box filter of the previous one. Resizing every level
+    // from the base image with a Triangle filter cost ~290 ms natively for L4's
+    // 2048² atlas (more in wasm); the chained box filter is a few milliseconds.
+    let mut pixels = std::borrow::Cow::Borrowed(base);
+    let (mut width, mut height) = (width, height);
+    for level in 0..mip_level_count {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &atlas,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        if level + 1 < mip_level_count {
+            let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+            // Standalone sprites may have odd dimensions. Include the last row/column.
+            let next = if (width > 1 && width % 2 == 1) || (height > 1 && height % 2 == 1) {
+                let image = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+                    width,
+                    height,
+                    pixels.as_ref(),
+                )
+                .unwrap();
+                image::imageops::resize(&image, w, h, image::imageops::FilterType::Triangle)
+                    .into_raw()
+            } else {
+                downsample_rgba(&pixels, width, height, w, h)
+            };
+            pixels = std::borrow::Cow::Owned(next);
+            (width, height) = (w, h);
+        }
+    }
+    atlas
+}
+
+fn map_binding(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("map bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn atlas_rect(uv: [f32; 4], width: u32, height: u32) -> [u32; 4] {
+    // Atlas UV endpoints are texel centers; both endpoints belong to the sprite.
+    let [u, v, s, t] = uv;
+    let x = (u.min(s) * width as f32) as u32;
+    let y = (v.min(t) * height as f32) as u32;
+    [
+        x,
+        y,
+        (u.max(s) * width as f32) as u32 - x + 1,
+        (v.max(t) * height as f32) as u32 - y + 1,
+    ]
+}
+
+struct SpriteBatch {
+    buffer: Option<wgpu::Buffer>,
+    runs: Vec<(std::ops::Range<u32>, Option<usize>)>,
+}
+
+impl SpriteBatch {
+    fn upload(
+        device: &wgpu::Device,
+        label: &str,
+        instances: &[Instance],
+        mut tile_for: impl FnMut([f32; 4]) -> usize,
+    ) -> Self {
+        let mut runs: Vec<(std::ops::Range<u32>, Option<usize>)> = Vec::new();
+        let mut data = std::borrow::Cow::Borrowed(instances);
+        for (i, instance) in instances.iter().enumerate() {
+            let tile = (instance.flags & crate::scene::FLAG_TILED != 0).then(|| {
+                let [u, v, s, t] = instance.uv;
+                let left = f32::from(u > s);
+                let bottom = f32::from(v >= t);
+                data.to_mut()[i].uv = [left, bottom, 1. - left, 1. - bottom];
+                tile_for(instance.uv)
+            });
+            if let Some((range, previous)) = runs.last_mut()
+                && *previous == tile
+            {
+                range.end += 1;
+            } else {
+                runs.push((i as u32..i as u32 + 1, tile));
+            }
+        }
+        Self {
+            buffer: upload_instances(device, label, &data),
+            runs,
+        }
+    }
 }
 
 fn draw_buffer(

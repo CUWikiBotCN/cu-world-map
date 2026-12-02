@@ -170,6 +170,11 @@ fn tiled_sprite_repeats_its_transparent_border_and_bright_center() {
             scene.atlas_pixels[offset..offset + 4].copy_from_slice(&[255, 0, 0, 255]);
         }
     }
+    for row in scene.atlas_pixels.as_chunks_mut::<32>().0 {
+        for pixel in row[16..].as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[0, 255, 0, 255]);
+        }
+    }
     let center = [1024., 1024.]; // Clear of the fixture's terrain and objects.
     scene.above.push(Instance {
         center,
@@ -180,6 +185,12 @@ fn tiled_sprite_repeats_its_transparent_border_and_bright_center() {
         flags: FLAG_TILED,
         tile_repeat: [2., 1.],
         ..Instance::default()
+    });
+    let distant = [1056., 1024.];
+    scene.above.push(Instance {
+        center: distant,
+        tile_repeat: [256., 256.],
+        ..*scene.above.last().unwrap()
     });
     let mut renderer = match HeadlessRenderer::new(&scene) {
         Ok(renderer) => renderer,
@@ -197,6 +208,13 @@ fn tiled_sprite_repeats_its_transparent_border_and_bright_center() {
     assert!(
         red(31) < 100 && red(32) < 100,
         "both borders should be dark"
+    );
+    let camera = ViewCamera::new(distant, 4., [64., 32.]);
+    let pixels = renderer.render(64, 32, &camera).unwrap();
+    let sample = &pixels[(16 * 64 + 32) * 4..][..3];
+    assert!(
+        sample[0] > sample[1],
+        "atlas neighbor leaked into tile: {sample:?}"
     );
 }
 
