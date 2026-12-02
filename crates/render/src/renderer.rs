@@ -2995,6 +2995,8 @@ impl Renderer {
             pass.set_pipeline(&self.liquid_pipeline);
             pass.set_bind_group(0, self.atlas_bind_group(), &[]);
             pass.set_bind_group(1, light_group, &[]);
+            pass.set_bind_group(2, &self.visibility_bind_group, &[]);
+            pass.set_bind_group(3, &self.object_visibility_bind_group, &[]);
         }
         draw_chunk_liquids(&mut pass, chunks, layer_index);
     }

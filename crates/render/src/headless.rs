@@ -154,6 +154,35 @@ impl HeadlessRenderer {
 }
 
 #[test]
+fn flat_liquids_draw_visible_pixels() {
+    use cu_world_map_core::{Export, GroupRegistry, LiquidShading, ViewSettings};
+
+    let export = Export::open_zip(include_bytes!("../../../fixtures/synthetic.cuwe.zip")).unwrap();
+    let scene = crate::build_scene(&export, &GroupRegistry::embedded()).unwrap();
+    let mut renderer = match HeadlessRenderer::new(&scene) {
+        Ok(renderer) => renderer,
+        Err(HeadlessError::Adapter(message) | HeadlessError::Device(message)) => {
+            eprintln!("skipping GPU liquid test: {message}");
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let camera = ViewCamera::new([0., 0.], 2., [256., 256.]);
+    let mut settings = ViewSettings::default();
+    settings.liquids.shading = LiquidShading::Flat;
+    renderer.renderer.apply(&settings);
+    let flat = renderer.render(256, 256, &camera).unwrap();
+    settings.liquids.enabled = false;
+    renderer.renderer.apply(&settings);
+    let hidden = renderer.render(256, 256, &camera).unwrap();
+    assert!(flat.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]));
+    assert!(
+        flat != hidden,
+        "flat liquids should contribute to the frame"
+    );
+}
+
+#[test]
 fn object_search_rings_follow_the_camera_and_clear_completely() {
     use cu_world_map_core::{Export, GroupRegistry};
 
