@@ -28,12 +28,13 @@ struct InstanceIn {
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
+    @location(0) local_uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) flags: u32,
     @location(3) world: vec2<f32>,
     @location(4) @interpolate(flat) type_id: u32,
     @location(5) @interpolate(flat) object_id: u32,
+    @location(6) @interpolate(flat) atlas_rect: vec4<f32>,
 };
 
 @vertex
@@ -48,15 +49,12 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32, instance: InstanceIn) -> Ve
     );
     let corner = corners[vertex_index];
     let local = (corner + vec2<f32>(1.0, 1.0)) * 0.5;
-    var uv = mix(instance.uv.xy, instance.uv.zw, local);
-    if ((instance.flags & 1u) != 0u) {
-        uv = mix(instance.uv.xy, instance.uv.zw, fract(local * instance.tile_repeat));
-    }
 
     var out: VertexOut;
     let world = instance.center + instance.axis_x * corner.x + instance.axis_y * corner.y;
     out.position = uniforms.view * vec4<f32>(world, 0.0, 1.0);
-    out.uv = uv;
+    out.local_uv = select(local, local * instance.tile_repeat, (instance.flags & 1u) != 0u);
+    out.atlas_rect = instance.uv;
     out.color = instance.color;
     out.flags = instance.flags;
     out.world = world;
@@ -84,7 +82,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    let texel = textureSample(atlas, atlas_sampler, in.uv);
+    let local = select(in.local_uv, fract(in.local_uv), (in.flags & 1u) != 0u);
+    let uv = mix(in.atlas_rect.xy, in.atlas_rect.zw, local);
+    // Choose the mip level from continuous coordinates, including across tile boundaries.
+    let uv_span = in.atlas_rect.zw - in.atlas_rect.xy;
+    let texel = textureSampleGrad(atlas, atlas_sampler, uv,
+        dpdx(in.local_uv) * uv_span, dpdy(in.local_uv) * uv_span);
     let span = max(uniforms.light_rect.zw - uniforms.light_rect.xy, vec2<f32>(1e-6, 1e-6));
     let light_uv = vec2<f32>(
         (in.world.x - uniforms.light_rect.x) / span.x,

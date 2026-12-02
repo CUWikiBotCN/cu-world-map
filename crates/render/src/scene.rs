@@ -1536,16 +1536,18 @@ fn below_wall_splits(
     backgrounds: &[SortedInstance],
     wallholes: &[WallHoleRecord],
 ) -> [u32; 2] {
-    let Some(hole) = wallholes.first() else {
-        return [0, 0];
-    };
     // Keep the wall draws batched, but don't let earlier sprites cover either batch.
-    let before_holes = below.partition_point(|item| (item.key, item.tie) < (hole.key, hole.tie));
+    let before_holes = wallholes
+        .first()
+        .map(|hole| below.partition_point(|item| (item.key, item.tie) < (hole.key, hole.tie)));
     let before_backgrounds = backgrounds.first().map_or(0, |background| {
-        below[..before_holes]
+        below[..before_holes.unwrap_or(below.len())]
             .partition_point(|item| (item.key, item.tie) < (background.key, background.tie))
     });
-    [before_backgrounds as u32, before_holes as u32]
+    [
+        before_backgrounds as u32,
+        before_holes.unwrap_or(before_backgrounds) as u32,
+    ]
 }
 
 #[derive(Clone, Copy)]
@@ -3194,7 +3196,8 @@ mod tests {
         }];
         assert_eq!(below_wall_splits(&below, &backgrounds, &holes), [1, 2]);
         assert_eq!(below_wall_splits(&below, &[], &holes), [0, 2]);
-        assert_eq!(below_wall_splits(&below, &backgrounds, &[]), [0, 0]);
+        assert_eq!(below_wall_splits(&below, &backgrounds, &[]), [1, 1]);
+        assert_eq!(below_wall_splits(&below, &[], &[]), [0, 0]);
     }
 
     #[test]

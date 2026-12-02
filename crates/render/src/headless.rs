@@ -154,6 +154,53 @@ impl HeadlessRenderer {
 }
 
 #[test]
+fn tiled_sprite_repeats_its_transparent_border_and_bright_center() {
+    use crate::scene::{FLAG_TILED, Instance};
+    use cu_world_map_core::{Export, GroupRegistry};
+
+    let export = Export::open_zip(include_bytes!("../../../fixtures/synthetic.cuwe.zip")).unwrap();
+    let mut scene = crate::build_scene(&export, &GroupRegistry::embedded()).unwrap();
+    // A 4x4 sprite in the left half of an 8x4 atlas. Only its middle 2x2 texels glow.
+    scene.atlas_width = 8;
+    scene.atlas_height = 4;
+    scene.atlas_pixels = vec![0; 8 * 4 * 4];
+    for y in 1..3 {
+        for x in 1..3 {
+            let offset = (y * 8 + x) * 4;
+            scene.atlas_pixels[offset..offset + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+    }
+    let center = [1024., 1024.]; // Clear of the fixture's terrain and objects.
+    scene.above.push(Instance {
+        center,
+        axis_x: [8., 0.],
+        axis_y: [0., 4.],
+        uv: [0.5 / 8., 3.5 / 4., 3.5 / 8., 0.5 / 4.],
+        color: [1.; 4],
+        flags: FLAG_TILED,
+        tile_repeat: [2., 1.],
+        ..Instance::default()
+    });
+    let mut renderer = match HeadlessRenderer::new(&scene) {
+        Ok(renderer) => renderer,
+        Err(HeadlessError::Adapter(message) | HeadlessError::Device(message)) => {
+            eprintln!("skipping GPU tiled sprite test: {message}");
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    renderer.set_post_enabled(false);
+    let camera = ViewCamera::new(center, 4., [64., 32.]);
+    let image = renderer.render(64, 32, &camera).unwrap();
+    let red = |x: usize| image[(16 * 64 + x) * 4];
+    assert!(red(16) > 200 && red(48) > 200, "both centers should glow");
+    assert!(
+        red(31) < 100 && red(32) < 100,
+        "both borders should be dark"
+    );
+}
+
+#[test]
 fn flat_liquids_draw_visible_pixels() {
     use cu_world_map_core::{Export, GroupRegistry, LiquidShading, ViewSettings};
 
